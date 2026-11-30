@@ -21,7 +21,10 @@ def without_model_readings(text, front):
     readings = front.get("model_readings") or []
     if not readings:
         return text
-    return MODEL_READING.sub(lambda m: m[1] if normalize(m[2]) in readings else m[0], text)
+    # A supplemental slide reading shares its locator with the preceding code block.
+    last = {normalize(match[2]): match.start() for match in MODEL_READING.finditer(text)}
+    return MODEL_READING.sub(lambda m: m[1] if normalize(m[2]) in readings
+                             and m.start() == last[normalize(m[2])] else m[0], text)
 
 
 def normalize(label):

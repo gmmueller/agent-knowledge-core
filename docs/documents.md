@@ -15,7 +15,8 @@ Captures go in `library/<publisher>/raw/doc/`. Each one records `source_sha256` 
 | PDF | `p. 3` for the third PDF page |
 | PPTX | `slide 2` |
 | XLSX | `Sheet1!A1` or `'Budget Q1'!A1` for a cell. Model commands can also emit `sheet 1 row 2` for a row |
-| DOCX, TXT, Markdown, HTML, and other text | `¶2` or `¶ 2` |
+| DOCX | `¶2` or `¶ 2` for a paragraph, or `p. 3` for a model reading on the third rendered page |
+| TXT, Markdown, HTML, and other text | `¶2` or `¶ 2` |
 
 Cite the actual raw path with the locator, for example `([[library/standards/raw/doc/<capture>]] @ p. 3)`. To quote a reference document without a named author, use `> "Quoted words." — ([[library/standards/raw/doc/<capture>]] @ p. 3)`.
 
@@ -28,6 +29,12 @@ With `OPENAI_API_KEY` set, the built-in PDF adapter sends pages with fewer than 
 Set `OPENAI_PDF_MODEL` to override `gpt-6.1-terra`. Set `OPENAI_BASE_URL` to change the API base URL. The adapter checks model availability before the first model request. If the key or model is unavailable, the adapter warns and uses the extracted text.
 
 The adapter caches successful readings, including blank pages, in `<workspace>/.secrets/pdf-page-readings/`. Captures reuse cached readings for unchanged pages across editions. A nonblank model reading becomes the page's capture text and carries a `(model reading)` label. You can cite the page by number. Quote checks skip the model text.
+
+With the same key, model, and page cache, the built-in Office adapters capture text that the local readers may miss. A DOCX with a text box or an inline or floating picture of at least 12 square inches gets rendered to PDF. The adapter sends all rendered pages because DOCX paragraph locations do not reliably map to pages. For PPTX, the adapter sends only slides with a picture that takes up at least 60% of the slide area, or slides with a picture and fewer than 20 extracted characters. A picture set as the slide background counts as covering the whole slide. Native charts alone do not trigger the model pass. The export includes hidden slides to preserve the original slide numbers.
+
+The Office adapters keep the code text and chart values first and append `(model reading)` blocks. DOCX uses `p. N` for rendered PDF pages while keeping the numbered paragraph locators. PPTX uses the same `slide N` locator for the code text and its supplemental reading. Quote checks use the code text.
+
+Install the `soffice` executable on PATH to enable conversion. It runs headless with a temporary profile and a 60-second timeout. Linux uses `bwrap` or `unshare` for a separate network namespace. macOS uses `sandbox-exec` when available to deny network access. On Windows or any host without a supported network sandbox, the adapter keeps the original code-only capture. A missing key, converter, or sandbox produces a warning.
 
 If no adapter matches, the tool reads UTF-8 text, accepts a UTF-8 byte order mark, and splits paragraphs as it does for TXT. It refuses files with NUL bytes or invalid UTF-8, reports each refusal on stderr, and continues the scan. The tool exits with code 3 if it refused any file and code 2 on other errors.
 
