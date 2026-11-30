@@ -258,15 +258,144 @@ class DocumentCapture(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 docs.model_blocks(src, (["parser"], "fake"))
 
-    def test_folder_cli_captures_supported_files(self):
+    def run_capture(self, *args):
+        return subprocess.run([sys.executable, "-X", "utf8", "-I", str(TOOLS / "doc_to_raw.py"),
+                               "--workspace", str(self.root), "standards", *map(str, args)],
+                              capture_output=True, text=True, encoding="utf-8")
+
+    def write_command(self, name, payload):
+        script = self.root / f"{name}.py"
+        brainlib.write_text(script, "import pathlib, sys\n"
+                            "source = pathlib.Path(sys.argv[1])\n"
+                            "assert source.is_absolute() and source.is_file()\n"
+                            f"print({json.dumps(payload)!r})\n")
+        return [sys.executable, "-I", str(script)]
+
+    def write_adapter(self, name, extensions, text, *, output=None, **settings):
+        payload = {"blocks": [{"at": "¶1", "text": text}], **(output or {})}
+        command = self.write_command(name, payload)
+        path = self.root / "capture-adapters" / name / "adapter.yaml"
+        brainlib.write_text(path, yaml.safe_dump(dict(kind="command", version=1, extensions=extensions,
+                                                      command=command) | settings))
+        return path
+
+    def test_folder_cli_captures_text_and_builtin_files(self):
         brainlib.write_text(self.root / "inputs" / "nested" / "guide.md", "A guide.")
-        brainlib.write_text(self.root / "inputs" / "ignore.jpg", "Ignored.")
-        result = subprocess.run([sys.executable, "-X", "utf8", "-I", str(TOOLS / "doc_to_raw.py"),
-                                 "--workspace", str(self.root), "standards", str(self.root / "inputs")],
-                                capture_output=True, text=True, encoding="utf-8")
+        brainlib.write_text(self.root / "inputs" / "notes.log", "A log entry.")
+        result = self.run_capture(self.root / "inputs")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(lr.read_catalogue("standards")), 1)
+        self.assertEqual(len(lr.read_catalogue("standards")), 2)
         self.assertIn("fetched:", (lr.pub_dir("standards") / "crawl-log.md").read_text(encoding="utf-8"))
+
+    def test_csv_uses_text_default(self):
+        src = self.root / "fruit.csv"
+        src.write_bytes(b"\xef\xbb\xbffruit,count\r\npear,2\r\n\r\napple,3")
+        path, _ = self.capture(src, [("¶1", "fruit,count pear,2"), ("¶2", "apple,3")])
+        front = brainlib.read_frontmatter(path)
+        self.assertEqual((front["parser"], front["adapter"], front["adapter_version"]), ("local:text", "text", 1))
+        self.assertTrue(path.stem.endswith(hashlib.sha256(b"local:text").hexdigest()[:12]))
+        self.assertNotIn("items", front)
+
+    def test_text_default_cannot_reuse_a_builtin_capture_with_the_same_slug(self):
+        builtin = self.root / "sample.txt"
+        unmatched = builtin.with_suffix(".dat")
+        for path in (builtin, unmatched):
+            path.write_bytes(b"sample\0")
+        docs.capture("standards", builtin, slug="sample")
+        with self.assertRaisesRegex(ValueError, "binary file with no capture adapter"):
+            docs.capture("standards", unmatched, slug="sample")
+        unmatched.write_bytes(b"\0" * (1 << 20))
+        with patch.object(pathlib.Path, "read_bytes", side_effect=AssertionError("read the whole binary")):
+            with self.assertRaisesRegex(ValueError, "binary file with no capture adapter"):
+                docs.capture("standards", unmatched, slug="sample")
+
+    def test_binary_refusal_continues_folder_scan(self):
+        inputs = self.root / "inputs"
+        brainlib.write_text(inputs / "later.log", "Still captured.")
+        (inputs / "first.dat").write_bytes(b"binary\0")
+        (inputs / "invalid.dat").write_bytes(b"\xff")
+        result = self.run_capture(inputs)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stderr.splitlines(), [
+            "refused first.dat: binary file with no capture adapter",
+            "refused invalid.dat: binary file with no capture adapter",
+        ])
+        captures = list((lr.pub_dir("standards") / "raw" / "doc").glob("*.md"))
+        self.assertEqual([brainlib.read_frontmatter(path)["file"] for path in captures], ["later.log"])
+        result = self.run_capture(inputs / "first.dat", "--slug", "binary")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertFalse(list((lr.pub_dir("standards") / "raw" / "doc").glob("doc-binary-*.md")))
+
+    def test_workspace_adapter_overrides_builtin_and_versions_the_capture(self):
+        src = self.root / "guide.TXT"
+        brainlib.write_text(src, "Built-in text.")
+        settings = self.write_adapter("guide", [".txt"], "Adapter text.", version="1", model="example")
+        capture = docs.capture("standards", src)
+        front = brainlib.read_frontmatter(capture)
+        self.assertEqual((front["adapter"], front["adapter_version"], front["parser"]), ("guide", "1", "model:example"))
+        self.assertIn("Adapter text.", capture.read_text(encoding="utf-8"))
+        self.assertEqual(capture, docs.capture("standards", src))
+        brainlib.write_text(settings, yaml.safe_dump(brainlib.load_yaml(settings) | {"version": "2"}))
+        self.assertNotEqual(capture, docs.capture("standards", src))
+
+    def test_workspace_adapter_order_and_content_check(self):
+        self.write_adapter("z-general", [".dat"], "General data.")
+        self.write_adapter("a-tagged", [".dat"], "Tagged data.", content_check="(?m)^tag")
+        tagged = self.root / "tagged.dat"
+        tagged.write_bytes(b"tag\0\xff")
+        late_tag = self.root / "late.dat"
+        late_tag.write_bytes(b"x" * 65536 + b"\ntag")
+        self.assertEqual(brainlib.read_frontmatter(docs.capture("standards", tagged))["adapter"], "a-tagged")
+        self.assertEqual(brainlib.read_frontmatter(docs.capture("standards", late_tag))["adapter"], "z-general")
+
+    def test_legacy_model_cli_uses_old_key_and_frontmatter(self):
+        src = self.root / "guide.txt"
+        brainlib.write_text(src, "Built-in text.")
+        self.write_adapter("guide", [".txt"], "Workspace adapter text.")
+        command = self.write_command("model", {"blocks": [{"at": "¶ 1", "text": "Model text."}],
+                                               "items": [{"label": "Guide", "at": "¶1"}]})
+        brainlib.write_text(self.root / "workspace.yaml", yaml.safe_dump(
+            {"doc_parser": {"command": command, "model": "sample"}}))
+        result = self.run_capture(src, "--backend", "model", "--slug", "guide-v1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        parser_hash = hashlib.sha256(json.dumps((command, "sample")).encode("utf-8")).hexdigest()[:12]
+        source_hash = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+        path = lr.pub_dir("standards") / "raw" / "doc" / f"doc-guide-v1-{source_hash}-{parser_hash}.md"
+        self.assertIn("Model text.", path.read_text(encoding="utf-8"))
+        front = brainlib.read_frontmatter(path)
+        self.assertEqual(front["parser"], "model:sample")
+        self.assertFalse({"adapter", "adapter_version", "items"} & front.keys())
+
+    def test_workspace_command_items_and_warnings(self):
+        src = self.root / "fruit.dat"
+        brainlib.write_text(src, "Sample data.")
+        self.write_adapter("fruit", [".dat"], "Sample row.", output={
+            "items": [{"label": "Sample", "at": "¶ 1"}],
+            "warnings": ["Some rows are empty."],
+        })
+        result = self.run_capture(src)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.splitlines(), ["warning: fruit.dat: Some rows are empty."])
+        raw = lr.pub_dir("standards") / "raw"
+        path, = (raw / "doc").glob("*.md")
+        self.assertEqual(brainlib.read_frontmatter(path)["items"], [{"label": "Sample", "at": "¶1"}])
+        self.assertEqual(raw_guard.check(raw), {})
+
+    def test_invalid_workspace_items_are_rejected(self):
+        src = self.root / "fruit.dat"
+        brainlib.write_text(src, "Sample data.")
+        self.write_adapter("fruit", [".dat"], "Sample row.", output={"items": [{"label": "Sample", "at": "¶2"}]})
+        with self.assertRaisesRegex(ValueError, "unknown block"):
+            docs.capture("standards", src)
+        self.assertFalse(list((lr.pub_dir("standards") / "raw" / "doc").glob("*.md")))
+
+    def test_invalid_workspace_configuration_names_the_file(self):
+        src = self.root / "fruit.dat"
+        brainlib.write_text(src, "Sample data.")
+        settings = self.write_adapter("fruit", [".dat"], "Parsed data.", content_check="[")
+        result = self.run_capture(src)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(f"{settings}:", result.stderr)
 
 
 if __name__ == "__main__":
