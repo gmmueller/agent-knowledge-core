@@ -344,11 +344,11 @@ def capture_adapters(workspace, config):
 
 
 def write_adapter_raw(path, front, body):
-    # The shared raw writer's frontmatter renderer only supports lists of scalars.
+    # The shared frontmatter renderer turns integers into strings and can't write item mappings.
     with brainlib.file_lock(path):
         if path.exists():
             raise FileExistsError(f"refusing to overwrite raw file: {path.relative_to(lr.ROOT)}")
-        front["captured"] = dt.date.today().isoformat()
+        front = {**front, "captured": dt.date.today().isoformat()}
         metadata = yaml.safe_dump(front, allow_unicode=True, sort_keys=False)
         brainlib.atomic_write(path, f"---\n{metadata}---\n\n{body}")
         raw_guard.record_capture(path)
