@@ -21,7 +21,7 @@ Cite the actual raw path with the locator, for example `([[library/standards/raw
 
 ## Choose a backend
 
-The default `--backend local` is free and works well for clean digital documents. It extracts visible text and spreadsheet cell values or formulas. Layout, charts and embedded images can need a different parser. For a PDF page with no text layer, it tries OCR if Tesseract is on PATH. It warns when a page still has no text.
+The default `--backend local` is free and works well for clean digital documents. It extracts visible text and spreadsheet cell values or formulas. In PowerPoint, it adds titles, series names, and category values from supported native charts to the slide's capture. Dates read as `YYYY-MM-DD`, and multi-level categories join with ` / `, as in `2025 / Q1: 10.0`. It skips a chart that python-pptx can't read and keeps the rest of the deck. Rerun capture on older PowerPoint files to get the chart values at a new raw path. Layout and embedded images can need a different parser. For a PDF page with no text layer, it tries OCR if Tesseract is on PATH. It warns when a page still has no text.
 
 Use `--backend model` when scans or difficult layouts need a model. Configure your own command in the private workspace's `workspace.yaml`. The framework supplies no provider or credentials. If you have OpenAI access, `gpt-6.1-terra` is a suggested cost and accuracy balance. It beat traditional OCR on PDFs in the maintainer's use.
 

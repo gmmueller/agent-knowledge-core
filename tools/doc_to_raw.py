@@ -20,6 +20,7 @@ import raw_guard
 FORMATS = {".pdf": "pypdf", ".docx": "python-docx", ".pptx": "python-pptx", ".xlsx": "openpyxl",
            ".txt": "text", ".md": "text", ".html": "beautifulsoup4", ".htm": "beautifulsoup4"}
 PACKAGES = {"python-docx": "docx", "python-pptx": "pptx", "beautifulsoup4": "bs4", "pymupdf": "fitz"}
+PPTX_PARSER = "local:python-pptx:2"
 LABELS = {".pdf": r"p\. [1-9]\d*", ".pptx": r"slide [1-9]\d*",
           ".xlsx": rf"(?:sheet [1-9]\d* row [1-9]\d*|{locators.SHEET_CELL})"}
 
@@ -71,6 +72,38 @@ def docx_paragraphs(container):
                     yield from docx_paragraphs(cell)
 
 
+def category_labels(plot):
+    # Date categories are cached as serial days with a date number format; m without h or s is a month.
+    formats = plot._element.xpath("./c:ser[1]/c:cat//c:formatCode/text()")
+    code = re.sub(r'"[^"]*"|\[[^]]*]|\\.|[_*].', "", formats[0]).lower() if formats else ""
+    dates = "d" in code or "y" in code or ("m" in code and not re.search(r"[hs]", code))
+    date1904 = plot._element.xpath("/c:chartSpace/c:date1904[not(@val) or @val = '1' or @val = 'true']")
+    epoch = dt.date(1904, 1, 1) if date1904 else dt.date(1899, 12, 30)
+
+    def text(label):
+        # Six digits of days stays inside the years Python dates can hold.
+        if dates and re.fullmatch(r"\d{1,6}(\.\d+)?", str(label)):
+            return (epoch + dt.timedelta(days=int(float(label)))).isoformat()
+        return str(label)
+    # Leaves come with their point index, blanks included; each parent label covers leaves from its index on.
+    parents = [[(category.idx, text(category.label)) for category in level]
+               for level in reversed(plot.categories.levels[1:])]
+    return [(category.idx, " / ".join([next((label for index, label in reversed(level) if index <= category.idx), "")
+                                        for level in parents] + [text(category.label)]))
+            for category in plot.categories]
+
+
+def plot_lines(plot):
+    labels = category_labels(plot)
+    for series in plot.series:
+        if series.name:
+            yield series.name
+        values = series.values
+        for index, label in labels:
+            if index < len(values) and values[index] is not None:
+                yield f"{label}: {values[index]}"
+
+
 def slide_text(shapes):
     for shape in shapes:
         if shape.has_text_frame:
@@ -78,6 +111,17 @@ def slide_text(shapes):
         elif shape.has_table:
             for row in shape.table.rows:
                 yield " | ".join(cell.text for cell in row.cells)
+        elif shape.has_chart:
+            chart = shape.chart
+            if chart.has_title and chart.chart_title.has_text_frame:
+                yield chart.chart_title.text_frame.text
+            for index in range(len(chart.plots)):
+                try:
+                    yield from list(plot_lines(chart.plots[index]))
+                except (ValueError, TypeError, RuntimeError):
+                    # python-pptx can't read some plots, such as 3D bar charts, some series, such as
+                    # 3D area charts, or empty cached values. Skip that plot and keep the rest of the deck.
+                    continue
         elif hasattr(shape, "shapes"):
             yield from slide_text(shape.shapes)
 
@@ -102,6 +146,7 @@ def local_blocks(src, content):
     if suffix == ".pptx":
         slides = dependency(package).Presentation(stream).slides
         blocks = [(f"slide {i}", "\n".join(slide_text(slide.shapes))) for i, slide in enumerate(slides, 1)]
+        return blocks, PPTX_PARSER
     elif suffix == ".xlsx":
         workbook = dependency(package).load_workbook(stream, read_only=True)
         try:
@@ -161,6 +206,8 @@ def capture(publisher, src, *, config=None, slug=None, published=None):
     identity = f"doc-{slug}" if slug else f"doc-{lr.slugify(src.stem)}-{suffix[1:]}-{source_hash[:12]}"
     capture_key = f"{identity}-{source_hash[:12]}" if slug else identity
     parser_key = json.dumps(config) if config is not None else f"local:{FORMATS[suffix]}"
+    if config is None and suffix == ".pptx":
+        parser_key = PPTX_PARSER
     if config is None and suffix == ".pdf" and which("tesseract"):
         parser_key += "+tesseract"
     parser_hash = hashlib.sha256(parser_key.encode("utf-8")).hexdigest()[:12]
