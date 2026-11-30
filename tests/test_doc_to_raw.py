@@ -507,15 +507,17 @@ class DocumentCapture(unittest.TestCase):
         self.assertEqual(brainlib.read_frontmatter(path)["untraced"], ["Sheet1!B9", "sheet 1 row 1"])
 
     def test_agent_warns_when_an_uploaded_sheet_has_rows_past_1000(self):
-        src = self.root / "pear.xlsx"
-        src.write_bytes(b"PK\0workbook")
         self.write_agent(extensions=[".xlsx"])
-        self.write_adapter("z-code", [".xlsx"], "", output={"blocks": [{"at": "Sheet1!A1", "text": "pear"},
-                                                                         {"at": "Sheet1!A" + str(1001), "text": "plum"}]})
         self.fake_provider([{"at": "Sheet1!A1", "text": "pear"}], [])
-        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
-            docs.capture("standards", src)
-        self.assertIn("saw only the first 1,000 rows of each sheet", stderr.getvalue())
+        for number, late in enumerate(("Sheet1!A" + str(1001), "sheet 1 row 1001")):
+            with self.subTest(late):
+                src = self.root / f"pear{number}.xlsx"
+                src.write_bytes(b"PK\0workbook")
+                self.write_adapter("z-code", [".xlsx"], "", output={"blocks": [{"at": "Sheet1!A1", "text": "pear"},
+                                                                                 {"at": late, "text": "plum"}]})
+                with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    docs.capture("standards", src)
+                self.assertIn("saw only the first 1,000 rows of each sheet", stderr.getvalue())
 
     def test_keyless_agent_does_not_stop_a_large_binary_refusal(self):
         src = self.root / "pear.recipe"

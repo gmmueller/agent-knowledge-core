@@ -412,7 +412,7 @@ def read_agent(src, content, following, *, name, provider, model, instructions, 
         parsed.warnings += (f"{name} returned untraced blocks: {', '.join(parsed.untraced)}",)
     # shortcut: OpenAI file inputs show only the first 1,000 rows of each sheet; send sheets as text if this warning shows up.
     if text is None and src.suffix.lower() == ".xlsx" and any(
-            int(match[1]) > 1000 for label, _ in original.blocks if (match := re.search(r"[A-Z]+(\d+)$", label))):
+            int(match[1]) > 1000 for label, _ in original.blocks if (match := re.search(r"(?:[A-Z]+|row )(\d+)$", label))):
         parsed.warnings += (f"{name} saw only the first 1,000 rows of each sheet; later rows were not read",)
     if count_check is not None:
         # Count on the unflattened text so (?m)^ anchors still see line starts.
