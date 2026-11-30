@@ -91,4 +91,4 @@ The capture path acts as the cache. Capture runs reuse the recorded file when th
 
 The capture records `adapter`, `adapter_version`, and `items` in frontmatter and uses `model:<provider>:<model>` as the parser. Each block carries a `(model reading)` label. The tool compares the block text with text from the next matching code adapter, ignoring case and collapsing whitespace. If the text fails to match, the tool warns, labels the block `(model reading, untraced)`, and lists its locator under `untraced` in frontmatter.
 
-The optional `count_check` counts regular expression matches in the extracted text after whitespace collapse. It warns if the count differs from the number of returned items. If the tool cannot extract text, it warns and skips both checks. The tool keeps all blocks when either check warns.
+The optional `count_check` counts regular expression matches in the extracted text, with its line breaks kept. Use `(?m)^` to match at the start of each line. It warns if the count differs from the number of returned items. If the tool cannot extract text, it warns and skips both checks. The tool keeps all blocks when either check warns.

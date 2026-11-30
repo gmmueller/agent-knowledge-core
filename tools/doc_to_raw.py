@@ -387,8 +387,8 @@ def read_agent(src, content, following, *, name, provider, model, instructions, 
             original = source.read(src, content)
     except Exception:
         original = None
-    extracted = " ".join(text for _, text in original.blocks) if original else ""
-    extracted = " ".join(extracted.split())
+    joined = "\n".join(text for _, text in original.blocks) if original else ""
+    extracted = " ".join(joined.split())
     if not extracted:
         parsed.warnings += (f"{name} could not check source trace: no extractable text",)
         return parsed
@@ -399,7 +399,8 @@ def read_agent(src, content, following, *, name, provider, model, instructions, 
     if parsed.untraced:
         parsed.warnings += (f"{name} returned untraced blocks: {', '.join(parsed.untraced)}",)
     if count_check is not None:
-        expected = sum(1 for _ in count_check.finditer(extracted))
+        # Count on the unflattened text so (?m)^ anchors still see line starts.
+        expected = sum(1 for _ in count_check.finditer(joined))
         if len(parsed.items) != expected:
             parsed.warnings += (f"{name} returned {len(parsed.items)} items; count check expected {expected}",)
     return parsed

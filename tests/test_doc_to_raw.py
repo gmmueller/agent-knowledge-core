@@ -436,7 +436,7 @@ class DocumentCapture(unittest.TestCase):
     def test_agent_trace_and_count_checks_use_the_next_matching_code_adapter(self):
         src = self.root / "pear.recipe"
         src.write_bytes(b"recipe\n")
-        self.write_agent(count_check=r"\bingredient: \w+")
+        self.write_agent(count_check=r"(?m)^ingredient:\s+\w+")
         self.write_agent("s-model")
         self.write_adapter("z-code", [".recipe"], "ingredient:  pear\ningredient:\n apple")
         reading = "ingredient: pear".upper()
