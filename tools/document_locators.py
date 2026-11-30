@@ -7,6 +7,23 @@ DOCUMENT = rf"(?:p\.\s*\d+|slide \d+|sheet \d+ row \d+|{SHEET_CELL})"
 BLOCK = re.compile(rf"^\*\*\[({DOCUMENT})\]\*\*(?:[ \t]+(.*))?$")
 
 
+MODEL_READING = re.compile(
+    rf"(?m)^(\*\*\[({DOCUMENT}|{PARAGRAPH})\]\*\*)[ \t]+\(model reading(?:, untraced)?\)(?:[ \t]+.*)?$"
+)
+
+
+def without_model_readings(text, front):
+    """Keep document locators available for citations without exposing model text to quote checks."""
+    if front.get("method") != "document":
+        return text
+    if str(front.get("parser")).startswith("model:openai:"):
+        return MODEL_READING.sub(r"\1", text)
+    readings = front.get("model_readings") or []
+    if not readings:
+        return text
+    return MODEL_READING.sub(lambda m: m[1] if normalize(m[2]) in readings else m[0], text)
+
+
 def normalize(label):
     if re.fullmatch(PARAGRAPH, label):
         return "¶" + label[1:].strip()

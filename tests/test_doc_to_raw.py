@@ -452,7 +452,22 @@ class DocumentCapture(unittest.TestCase):
         self.assertEqual(brainlib.read_frontmatter(path)["untraced"], ["¶2"])
         self.assertIn(f"**[¶1]** (model reading) {reading}", path.read_text(encoding="utf-8"))
         self.assertIn("**[¶2]** (model reading, untraced) ingredient: plum", path.read_text(encoding="utf-8"))
+        rel = path.relative_to(self.root).as_posix()
+        for at, quote in (("¶1", reading), ("¶2", "ingredient: plum")):
+            errors = []
+            check_wiki.check_cite(self.brain, rel, at, quote, "fixture", errors)
+            self.assertEqual(len(errors), 1)
         fake.assert_called_once()
+
+    def test_agent_recaptures_when_the_api_endpoint_changes(self):
+        src = self.root / "pear.recipe"
+        src.write_bytes(b"recipe\n")
+        self.write_agent()
+        fake = self.fake_provider([{"at": "¶1", "text": "recipe"}], [])
+        first = docs.capture("standards", src)
+        os.environ["OPENAI_BASE_URL"] = "https://example.invalid/v1"
+        self.assertNotEqual(docs.capture("standards", src), first)
+        self.assertEqual(fake.call_count, 2)
 
     def test_agent_recaptures_when_the_trace_adapter_changes(self):
         src = self.root / "pear.recipe"

@@ -322,6 +322,10 @@ def object_schema(properties):
             "additionalProperties": False}
 
 
+def openai_base_url():
+    return (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+
+
 def openai_read(model, instructions, *, file_name, content, text):
     key = os.environ.get("OPENAI_API_KEY")
     if not key:
@@ -337,10 +341,9 @@ def openai_read(model, instructions, *, file_name, content, text):
         "blocks": {"type": "array", "items": object_schema({"at": strings, "text": strings})},
         "items": {"type": "array", "items": object_schema({"label": strings, "at": strings})},
     })
-    base_url = os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
     try:
         response = requests.post(
-            f"{base_url.rstrip('/')}/responses",
+            f"{openai_base_url()}/responses",
             headers={"authorization": f"Bearer {key}"},
             json={"model": model, "instructions": instructions, "store": False,
                   "input": [{"role": "user", "content": [file_part]}],
@@ -475,7 +478,8 @@ def load_adapter(path):
                 raise ValueError(f"{instructions_path}: instructions must be UTF-8 text") from None
             if not instructions.strip():
                 raise ValueError(f"{instructions_path}: instructions must be non-empty")
-            key_data.update(provider=provider, instructions_sha256=hashlib.sha256(instructions_bytes).hexdigest(),
+            key_data.update(provider=provider, base_url=openai_base_url(),
+                            instructions_sha256=hashlib.sha256(instructions_bytes).hexdigest(),
                             count_check=data.get("count_check"))
             key_env = "OPENAI_API_KEY"
 
