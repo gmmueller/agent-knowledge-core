@@ -1,4 +1,5 @@
 """Offline document fixtures and citation checks."""
+import datetime as dt
 import hashlib
 import importlib
 import io
@@ -24,6 +25,9 @@ import raw_guard
 
 class DocumentCapture(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        for variable in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_PDF_MODEL"):
+            os.environ.pop(variable, None)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = pathlib.Path(folder.name).resolve()
@@ -87,6 +91,266 @@ class DocumentCapture(unittest.TestCase):
         ocr.assert_called_once()
         self.assertTrue(ocr.call_args.kwargs["input"].startswith(b"\x89PNG"))
         self.assertEqual(brainlib.read_frontmatter(path)["parser"], "local:pypdf+tesseract")
+
+    def make_pdf(self, name, pages):
+        self.optional("pypdf")
+        fitz = self.optional("pymupdf")
+        src = self.root / name
+        with fitz.open() as pdf:
+            for text, image_fraction in pages:
+                page = pdf.new_page(width=240, height=320)
+                if image_fraction:
+                    pixels = fitz.Pixmap(fitz.csRGB, 10, 10, bytes(range(100)) * 3, False)
+                    bounds = (0, 0, page.rect.width * image_fraction, page.rect.height)
+                    page.insert_image(bounds, pixmap=pixels)
+                if text:
+                    page.insert_text((20, 20), text)
+            src.write_bytes(pdf.tobytes())
+        return src
+
+    def fake_pdf_provider(self, side_effect=None, status=200):
+        os.environ.update(OPENAI_API_KEY="offline-test", OPENAI_BASE_URL="https://example.invalid/v1/")
+        get = self.enterContext(patch.object(docs.requests, "get"))
+        get.return_value.status_code = status
+        fake = unittest.mock.Mock(side_effect=side_effect or self.fake_page_readings)
+        self.enterContext(patch.dict(docs.PROVIDERS, {"openai": fake}))
+        self.enterContext(patch.object(docs, "which", return_value=None))
+        return fake, get
+
+    def fake_page_readings(self, model, instructions, *, file_name, content, text, schema):
+        self.assertIsNone(text)
+        self.assertEqual(file_name, "pages.pdf")
+        self.assertLessEqual(len(content), docs.PDF_MAX_SLICE_BYTES)
+        pages = self.optional("pypdf").PdfReader(io.BytesIO(content)).pages
+        self.assertLessEqual(len(pages), docs.PDF_MAX_SLICE_PAGES)
+        self.assertEqual(schema["required"], ["pages"])
+        self.assertFalse(schema["additionalProperties"])
+        shape = schema["properties"]["pages"]
+        self.assertEqual((shape["minItems"], shape["maxItems"]), (len(pages), len(pages)))
+        self.assertEqual(shape["items"]["required"], ["page", "text"])
+        self.assertFalse(shape["items"]["additionalProperties"])
+        return {"pages": [{"page": index, "text": f"Model read the page {page.extract_text().strip() or 'scan'}."}
+                          for index, page in enumerate(pages, 1)]}
+
+    def test_pdf_model_flags_scans_and_large_images_and_excludes_readings_from_quote_checks(self):
+        plain = "(model reading) can appear in ordinary text."
+        mixed = "A long text layer beside an image."
+        src = self.make_pdf("guide.pdf", [(plain, 0), ("", 1), (mixed, 0.7)])
+        fake, get = self.fake_pdf_provider()
+        with patch.object(docs, "which", return_value="tesseract"), patch.object(
+            docs.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"An OCR line with enough text.")
+        ) as ocr:
+            path, rel = self.capture(src, [("p. 1", plain), ("p. 2", None), ("p. 3", None)])
+        ocr.assert_called_once()
+        fake.assert_called_once()
+        self.assertEqual(fake.call_args.args[0], "gpt-6.1-terra")
+        get.assert_called_once_with("https://example.invalid/v1/models/gpt-6.1-terra",
+                                    headers={"authorization": "Bearer offline-test"}, timeout=15,
+                                    allow_redirects=False)
+        expected = "Model read the page scan."
+        body = path.read_text(encoding="utf-8")
+        self.assertIn(f"**[p. 1]** {plain}", body)
+        self.assertIn(f"**[p. 2]** (model reading) {expected}", body)
+        self.assertIn(f"**[p. 3]** (model reading) Model read the page {mixed}.", body)
+        front = brainlib.read_frontmatter(path)
+        self.assertEqual(front["parser"], "local:pypdf+tesseract+model:openai:gpt-6.1-terra")
+        self.assertEqual(front["model_readings"], ["p. 2", "p. 3"])
+        for at in ("p. 2", "page text"):
+            errors = []
+            check_wiki.check_cite(self.brain, rel, at, expected, "fixture", errors)
+            self.assertEqual(len(errors), 1)
+            self.assertNotIn("found elsewhere", errors[0])
+        answers = self.root / "answers.md"
+        brainlib.write_text(answers, f'"{expected}" ([[{rel}]] @ p. 2)\n"{expected}"\n')
+        result = subprocess.run([sys.executable, "-X", "utf8", "-I", str(TOOLS / "verify_eval_quotes.py"),
+                                 "--brain", str(self.brain), str(answers)],
+                                capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("1 attributed quotes checked, 1 problems", result.stdout)
+        self.assertIn("1 quoted phrases checked against all raw text, 1 not found", result.stdout)
+
+    def test_pdf_model_checks_only_short_text_without_the_image_detector(self):
+        plain = "A sentence with enough extracted text."
+        src = self.make_pdf("guide.pdf", [(plain, 1), ("Short.", 0)])
+        fake, _ = self.fake_pdf_provider()
+        dependency = docs.dependency
+
+        def without_renderer(package):
+            if package == "pymupdf":
+                raise ValueError("renderer not installed")
+            return dependency(package)
+
+        with patch.object(docs, "dependency", side_effect=without_renderer):
+            path = docs.capture("standards", src)
+        fake.assert_called_once()
+        body = path.read_text(encoding="utf-8")
+        self.assertIn(f"**[p. 1]** {plain}", body)
+        self.assertIn("**[p. 2]** (model reading) Model read the page Short.", body)
+        # Installing the detector later redoes the capture instead of reusing it.
+        complete = docs.capture("standards", src)
+        self.assertNotEqual(complete, path)
+        self.assertIn(f"**[p. 1]** (model reading) Model read the page {plain}", complete.read_text(encoding="utf-8"))
+
+    def test_pdf_model_slices_and_bisects_request_and_validation_failures(self):
+        src = self.make_pdf("guide.pdf", [(f"Page {number}.", 0) for number in range(1, 6)])
+        attempts = []
+
+        def read(*args, **kwargs):
+            payload = self.fake_page_readings(*args, **kwargs)
+            pages = payload["pages"]
+            attempts.append([page["text"] for page in pages])
+            if len(pages) == 2:
+                if len(attempts) == 1:
+                    raise OSError("request failed")
+                pages.reverse()
+            return payload
+
+        fake, get = self.fake_pdf_provider(read)
+        with patch.object(docs, "PDF_MAX_SLICE_PAGES", 2):
+            path = docs.capture("standards", src)
+        self.assertEqual([len(pages) for pages in attempts], [2, 1, 1, 2, 1, 1, 1])
+        self.assertEqual(fake.call_count, 7)
+        get.assert_called_once()
+        body = path.read_text(encoding="utf-8")
+        for number in range(1, 6):
+            self.assertIn(f"**[p. {number}]** (model reading) Model read the page Page {number}.", body)
+
+    def test_pdf_model_slice_omits_unselected_pages_referenced_by_links(self):
+        src = self.make_pdf("guide.pdf", [("Short.", 0), ("A separate page linked from the short page.", 0)])
+        pymupdf = self.optional("pymupdf")
+        with pymupdf.open(stream=src.read_bytes(), filetype="pdf") as pdf:
+            pdf[0].insert_link({"kind": pymupdf.LINK_GOTO, "from": pdf[0].rect,
+                                "page": 1, "to": pymupdf.Point(0, 0)})
+            src.write_bytes(pdf.tobytes())
+        pypdf = self.optional("pypdf")
+        fake, _ = self.fake_pdf_provider()
+        docs.capture("standards", src)
+        fake.assert_called_once()
+        reader = pypdf.PdfReader(io.BytesIO(fake.call_args.kwargs["content"]))
+        page_objects = [obj for number in reader.xref[0] if number
+                        if isinstance(obj := reader.get_object(number), pypdf.generic.DictionaryObject)
+                        and obj.get("/Type") == "/Page"]
+        self.assertEqual(len(page_objects), 1)
+
+    def test_pdf_model_respects_pdf_byte_limit_and_skips_oversize_pages(self):
+        src = self.make_pdf("guide.pdf", [("First.", 0), ("Page too large.", 1), ("Third.", 0)])
+        pypdf = self.optional("pypdf")
+        reader = pypdf.PdfReader(src)
+        byte_limit = max(len(docs.pdf_slice(pypdf, reader, [index])) for index in (0, 2))
+        fake, _ = self.fake_pdf_provider()
+        with patch.object(docs, "PDF_MAX_SLICE_BYTES", byte_limit), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            path = docs.capture("standards", src)
+        self.assertEqual(fake.call_count, 2)
+        self.assertIn("p. 2: PDF model reading failed", stderr.getvalue())
+        self.assertIn("**[p. 2]** Page too large.", path.read_text(encoding="utf-8"))
+
+    def test_pdf_model_retries_single_page_and_preserves_quick_text_on_failure(self):
+        src = self.make_pdf("guide.pdf", [("Keep this line.", 0)])
+        fake, _ = self.fake_pdf_provider()
+        fake.side_effect = None
+        fake.return_value = {"pages": [{"page": 1, "text": "   "}]}
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            partial = docs.capture("standards", src)
+        self.assertEqual(fake.call_count, 2)
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            "warning: guide.pdf: p. 1: PDF model reading failed (could not read the page); using quick text",
+        ])
+        self.assertIn("**[p. 1]** Keep this line.", partial.read_text(encoding="utf-8"))
+        fake.side_effect = self.fake_page_readings
+        complete = docs.capture("standards", src)
+        self.assertEqual(fake.call_count, 3)
+        self.assertNotEqual(partial, complete)
+        self.assertIn("**[p. 1]** (model reading)", complete.read_text(encoding="utf-8"))
+        self.assertEqual(docs.capture("standards", src), complete)
+        self.assertEqual(fake.call_count, 3)
+
+    def test_pdf_model_caches_unchanged_and_blank_pages_across_pdf_editions(self):
+        src = self.make_pdf("guide.pdf", [("Same.", 0), ("Before.", 0), ("", 0)])
+
+        def read(*args, **kwargs):
+            payload = self.fake_page_readings(*args, **kwargs)
+            for row in payload["pages"]:
+                if row["text"] == "Model read the page scan.":
+                    row["text"] = None
+            return payload
+
+        fake, get = self.fake_pdf_provider(read)
+        first = docs.capture("standards", src)
+        self.make_pdf(src.name, [("", 0), ("After.", 0), ("Same.", 0)])
+        revised = docs.capture("standards", src)
+        self.assertNotEqual(first, revised)
+        self.assertEqual([len(self.optional("pypdf").PdfReader(io.BytesIO(call.kwargs["content"])).pages)
+                          for call in fake.call_args_list], [3, 1])
+        self.assertEqual(get.call_count, 2)
+        body = revised.read_text(encoding="utf-8")
+        self.assertIn("**[p. 1]** \n", body)
+        self.assertIn("**[p. 2]** (model reading) Model read the page After.", body)
+        self.assertIn("**[p. 3]** (model reading) Model read the page Same.", body)
+        cache = self.root / ".secrets" / "pdf-page-readings"
+        self.assertEqual(len(list(cache.glob("*.json"))), 4)
+
+        self.make_pdf(src.name, [("Same.", 0), ("After.", 0), ("", 0)])
+        docs.capture("standards", src)
+        self.assertEqual(fake.call_count, 2)
+        self.assertEqual(get.call_count, 2)
+
+        os.environ["OPENAI_PDF_MODEL"] = "test-model"
+        self.assertNotEqual(docs.capture("standards", src), revised)
+        self.assertEqual(fake.call_args.args[0], "test-model")
+        self.assertEqual(get.call_args.args, ("https://example.invalid/v1/models/test-model",))
+
+    def test_pdf_model_unavailable_once_per_run(self):
+        sources = [self.make_pdf(name, [("Quick text.", 0)]) for name in ("first.pdf", "second.pdf")]
+        fake, get = self.fake_pdf_provider(status=404)
+        adapters = docs.capture_adapters(self.root, None)
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            for src in sources:
+                path = docs.capture("standards", src, adapters=adapters)
+                self.assertIn("**[p. 1]** Quick text.", path.read_text(encoding="utf-8"))
+                self.assertEqual(brainlib.read_frontmatter(path)["parser"], "local:pypdf")
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            "warning: first.pdf: PDF model gpt-6.1-terra is unavailable; using quick text",
+        ])
+        get.assert_called_once()
+        fake.assert_not_called()
+
+    def test_pdf_model_unavailable_keeps_cached_page_readings(self):
+        src = self.make_pdf("guide.pdf", [("Same.", 0)])
+        fake, get = self.fake_pdf_provider()
+        docs.capture("standards", src)
+        self.make_pdf(src.name, [("Same.", 0), ("Other.", 0)])
+        get.return_value.status_code = 404
+        with patch("sys.stderr", new_callable=io.StringIO):
+            path = docs.capture("standards", src)
+        fake.assert_called_once()
+        body = path.read_text(encoding="utf-8")
+        self.assertIn("**[p. 1]** (model reading) Model read the page Same.", body)
+        self.assertIn("**[p. 2]** Other.", body)
+
+    def test_pdf_without_key_keeps_parent_capture_name_and_bytes(self):
+        literal = "(model reading) is a label."
+        src = self.make_pdf("guide.pdf", [("Quick text.", 0), (literal, 0)])
+        with patch.object(docs, "which", return_value=None), patch("sys.stderr", new_callable=io.StringIO) as stderr, \
+                patch.object(docs.requests, "get") as get:
+            path = docs.capture("standards", src, slug="guide")
+        get.assert_not_called()
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            "warning: guide.pdf: PDF model pass skipped: OPENAI_API_KEY is not set",
+        ])
+        source_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+        parser_hash = hashlib.sha256(b"local:pypdf").hexdigest()[:12]
+        self.assertEqual(path.name, f"doc-guide-{source_hash[:12]}-{parser_hash}.md")
+        expected = lr.render_front({
+            "source_id": "doc-guide", "publisher": "standards", "title": "guide", "kind": "doc",
+            "file": "guide.pdf", "method": "document", "parser": "local:pypdf",
+            "source_sha256": source_hash, "captured": dt.date.today().isoformat(),
+        }) + f"**[p. 1]** Quick text.\n\n**[p. 2]** {literal}\n"
+        self.assertEqual(path.read_bytes(), expected.encode("utf-8"))
+        rel = path.relative_to(self.root).as_posix()
+        errors = []
+        check_wiki.check_cite(self.brain, rel, "p. 2", literal, "fixture", errors)
+        self.assertEqual(errors, [])
+        self.assertFalse((self.root / ".secrets").exists())
 
     def test_docx_paragraphs_and_table(self):
         docx = self.optional("docx")
