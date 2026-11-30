@@ -304,6 +304,10 @@ class DocumentCapture(unittest.TestCase):
         docs.capture("standards", builtin, slug="sample")
         with self.assertRaisesRegex(ValueError, "binary file with no capture adapter"):
             docs.capture("standards", unmatched, slug="sample")
+        unmatched.write_bytes(b"\0" * (1 << 20))
+        with patch.object(pathlib.Path, "read_bytes", side_effect=AssertionError("read the whole binary")):
+            with self.assertRaisesRegex(ValueError, "binary file with no capture adapter"):
+                docs.capture("standards", unmatched, slug="sample")
 
     def test_binary_refusal_continues_folder_scan(self):
         inputs = self.root / "inputs"

@@ -355,14 +355,19 @@ def write_adapter_raw(path, front, body):
 
 
 def capture(publisher, src, *, config=None, slug=None, published=None, adapters=None):
+    suffix = src.suffix.lower()
+    if adapters is None:
+        adapters = capture_adapters(lr.ROOT, config)
+    # Adapters match on the suffix and a prefix, so refuse a large binary before reading all of it.
+    with src.open("rb") as handle:
+        prefix = handle.read(65536)
+    if b"\0" in prefix and next(adapter for adapter in adapters if adapter.matches(suffix, prefix)) is TEXT_DEFAULT:
+        raise BinaryWithoutAdapter(f"refused {src.name}: binary file with no capture adapter")
     content = src.read_bytes()
     source_hash = hashlib.sha256(content).hexdigest()
-    suffix = src.suffix.lower()
     extension = lr.slugify(suffix[1:]) if suffix else ""
     identity = f"doc-{slug}" if slug else f"doc-{lr.slugify(src.stem)}-{extension}-{source_hash[:12]}"
     capture_key = f"{identity}-{source_hash[:12]}" if slug else identity
-    if adapters is None:
-        adapters = capture_adapters(lr.ROOT, config)
     adapter = next(adapter for adapter in adapters if adapter.matches(suffix, content))
     if slug and adapter is TEXT_DEFAULT:
         # The fallback shares the built-in text key but records its own metadata.
