@@ -23,9 +23,15 @@ Cite the actual raw path with the locator, for example `([[library/standards/raw
 
 The default `--backend local` tries workspace adapters in folder-name order, then the built-in adapters for PDF, DOCX, PPTX, XLSX, TXT, Markdown, and HTML. The first adapter that matches the lower-case file suffix and any content check handles the file. Built-in adapters extract text, spreadsheet cells, and values from supported PowerPoint charts. Chart dates read as `YYYY-MM-DD`, and multi-level categories join with ` / `, as in `2025 / Q1: 10.0`. A chart that python-pptx can't read is skipped, and the rest of the deck is still captured. For PDF pages with no text layer, the PDF adapter tries OCR if Tesseract is on PATH.
 
+With `OPENAI_API_KEY` set, the built-in PDF adapter sends pages with fewer than 20 extracted characters to OpenAI. If PyMuPDF is installed, it also sends pages where one image covers at least 60% of the page. Without PyMuPDF, the capture is saved as partial, so a later capture with PyMuPDF installed checks those pages. Each request contains up to 50 pages and 32 mebibytes of PDF data. The slices omit annotations and navigation links. The adapter splits and retries failed slices. It keeps the extracted text for pages above the size limit and pages that still fail after two attempts on their own. A later capture can retry failed pages.
+
+Set `OPENAI_PDF_MODEL` to override `gpt-6.1-terra`. Set `OPENAI_BASE_URL` to change the API base URL. The adapter checks model availability before the first model request. If the key or model is unavailable, the adapter warns and uses the extracted text.
+
+The adapter caches successful readings, including blank pages, in `<workspace>/.secrets/pdf-page-readings/`. Captures reuse cached readings for unchanged pages across editions. A nonblank model reading becomes the page's capture text and carries a `(model reading)` label. You can cite the page by number. Quote checks skip the model text.
+
 If no adapter matches, the tool reads UTF-8 text, accepts a UTF-8 byte order mark, and splits paragraphs as it does for TXT. It refuses files with NUL bytes or invalid UTF-8, reports each refusal on stderr, and continues the scan. The tool exits with code 3 if it refused any file and code 2 on other errors.
 
-Use `--backend model` when scans or difficult layouts need a model. Configure the command in the private workspace's `workspace.yaml`. This flag gives that command precedence for every file.
+Use `--backend model` to run a configured parser for every input. Configure the command in the private workspace's `workspace.yaml`. This flag gives that command precedence for every file.
 
 ```yaml
 doc_parser:
