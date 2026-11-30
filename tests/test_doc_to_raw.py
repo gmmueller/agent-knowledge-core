@@ -362,6 +362,72 @@ class DocumentCapture(unittest.TestCase):
         document.save(src)
         self.capture(src, [("¶ 1", "First paragraph."), ("¶2", "Table text."), ("¶3", "Last paragraph.")])
 
+    def office_picture(self):
+        fitz = self.optional("pymupdf")
+        return io.BytesIO(fitz.Pixmap(fitz.csRGB, 10, 10, bytes(range(100)) * 3, False).tobytes("png"))
+
+    def make_office_docx(self, name, *, textbox=False, picture=None, floating=False, vml=None,
+                         text="A paragraph of code text."):
+        docx = self.optional("docx")
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls, qn
+
+        src = self.root / name
+        document = docx.Document()
+        paragraph = document.add_paragraph(text)
+        if textbox:
+            paragraph.add_run()._element.append(parse_xml(
+                f'<w:pict {nsdecls("w")} xmlns:v="urn:schemas-microsoft-com:vml">'
+                '<v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>Box text.</w:t></w:r></w:p>'
+                '</w:txbxContent></v:textbox></v:shape></w:pict>'
+            ))
+        if vml:
+            paragraph.add_run()._element.append(parse_xml(
+                f'<w:pict {nsdecls("w", "r")} xmlns:v="urn:schemas-microsoft-com:vml">'
+                f'<v:shape style="position:absolute;width:{vml * 72}pt;height:{vml * 72}pt">'
+                '<v:imagedata r:id="rId99"/></v:shape></w:pict>'
+            ))
+        if picture:
+            inline = document.add_picture(self.office_picture(), width=picture * 914400)._inline
+            if floating:
+                inline.tag = qn("wp:anchor")
+        document.save(src)
+        return src
+
+    def test_docx_uses_model_for_text_boxes_and_large_pictures(self):
+        pdf = self.make_pdf("rendered.pdf", [("Box text.", 0), ("Scan labels.", 0)]).read_bytes()
+        fake, get = self.fake_pdf_provider()
+        with patch.object(docs, "convert_office_pdf", return_value=pdf) as convert:
+            cases = (
+                ("plain.docx", {}, False),
+                ("logo.docx", {"picture": 1}, False),
+                ("vml-logo.docx", {"vml": 1}, False),
+                ("vml.docx", {"vml": 6}, True),
+                ("box.docx", {"textbox": True}, True),
+                ("inline.docx", {"picture": 4}, True),
+                ("floating.docx", {"picture": 4, "floating": True}, True),
+                ("scan.docx", {"textbox": True, "picture": 4}, True),
+            )
+            for name, features, flagged in cases:
+                with self.subTest(name=name):
+                    src = self.make_office_docx(name, **features)
+                    citations = [("¶1", "A paragraph of code text.")]
+                    if not flagged:
+                        path, _ = self.capture(src, citations)
+                        self.assertEqual(brainlib.read_frontmatter(path)["parser"], "local:python-docx")
+                        continue
+                    path, rel = self.capture(src, [*citations, ("p. 1", None), ("p. 2", None)])
+                    body = path.read_text(encoding="utf-8")
+                    self.assertLess(body.index("**[¶1]**"), body.index("**[p. 1]** (model reading)"))
+                    self.assertIn("**[p. 2]** (model reading) Model read the page Scan labels..", body)
+                    errors = []
+                    check_wiki.check_cite(self.brain, rel, "p. 1", "Model read the page Box text.", "fixture", errors)
+                    self.assertEqual(len(errors), 1)
+                    self.assertEqual(docs.capture("standards", src), path)
+        self.assertEqual(convert.call_count, 5)
+        get.assert_called_once()
+        fake.assert_called_once()  # The five conversions use the same rendered pages.
+
     def test_pptx_uses_exact_slide(self):
         pptx = self.optional("pptx")
         src = self.root / "slides.pptx"
@@ -400,8 +466,13 @@ class DocumentCapture(unittest.TestCase):
         chart.chart_title.text_frame.text = "quarterly sales"
         presentation.save(src)
 
-        path, _ = self.capture(src, [("slide 1", "quarterly sales"), ("slide 1", "pears"),
-                                     ("slide 1", "Spring: 12.5"), ("slide 1", "Autumn: 0.0")])
+        fake, get = self.fake_pdf_provider()
+        with patch.object(docs, "convert_office_pdf") as convert:
+            path, _ = self.capture(src, [("slide 1", "quarterly sales"), ("slide 1", "pears"),
+                                         ("slide 1", "Spring: 12.5"), ("slide 1", "Autumn: 0.0")])
+        convert.assert_not_called()
+        fake.assert_not_called()
+        get.assert_not_called()
         self.assertNotIn("Summer:", path.read_text(encoding="utf-8"))
 
     def test_pptx_chart_dates_and_category_levels_keep_their_meaning(self):
@@ -464,6 +535,136 @@ class DocumentCapture(unittest.TestCase):
 
         path, _ = self.capture(src, [("slide 1", "Volume by season")])
         self.assertNotIn("Spring:", path.read_text(encoding="utf-8"))
+
+    def test_pptx_sends_slides_with_picture_backgrounds(self):
+        pptx = self.optional("pptx")
+        from pptx.oxml import parse_xml
+        from pptx.oxml.ns import nsdecls
+
+        presentation = pptx.Presentation()
+        for _ in range(2):
+            presentation.slides.add_slide(presentation.slide_layouts[6])
+        presentation.slides[1].element.cSld.insert(0, parse_xml(
+            f'<p:bg {nsdecls("p", "a", "r")}><p:bgPr><a:blipFill><a:blip r:embed="rId99"/></a:blipFill>'
+            '<a:effectLst/></p:bgPr></p:bg>'
+        ))
+        content = io.BytesIO()
+        presentation.save(content)
+        pages = []
+        docs.pptx_blocks(None, content.getvalue(), with_model=lambda quick, selected: pages.extend(selected))
+        self.assertEqual(pages, [1])
+
+    def test_pptx_sends_only_picture_slides_and_keeps_code_text(self):
+        pptx = self.optional("pptx")
+        src = self.root / "charts.pptx"
+        presentation = pptx.Presentation()
+        code_quote = "(model reading) is a label printed on the chart."
+        for text, picture_fraction in (("Overview", 0), (code_quote, 0.7), ("chart", 0.2),
+                                       ("A long caption next to a small image.", 0.2)):
+            slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+            slide.shapes.add_textbox(0, 0, presentation.slide_width, 100000).text = text
+            if picture_fraction:
+                slide.shapes.add_picture(self.office_picture(), 0, 100000,
+                                         int(presentation.slide_width * picture_fraction), presentation.slide_height)
+        presentation.slides[1].element.set("show", "0")
+        presentation.save(src)
+        pdf = self.make_pdf("rendered.pdf", [(text, 0) for text in ("Overview", "Large", "Small", "Caption")])
+        fake, get = self.fake_pdf_provider()
+        mismatched = self.make_pdf("short.pdf", [("Overview", 0)]).read_bytes()
+        with patch.object(docs, "convert_office_pdf", return_value=mismatched), \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
+            fallback, _ = self.capture(src, [("slide 2", code_quote)])
+        fallback_bytes = fallback.read_bytes()
+        self.assertIn("converted PDF page count does not match", err.getvalue())
+        self.assertEqual(brainlib.read_frontmatter(fallback)["parser"], docs.PPTX_PARSER)
+        fake.assert_not_called()
+        get.assert_not_called()
+        with patch.object(docs, "convert_office_pdf", return_value=pdf.read_bytes()) as convert:
+            path, rel = self.capture(src, [("slide 1", "Overview"), ("slide 2", code_quote), ("slide 3", "chart")])
+        self.assertNotEqual(path, fallback)
+        self.assertEqual(fallback.read_bytes(), fallback_bytes)
+        convert.assert_called_once_with(src, src.read_bytes(), self.root)
+        get.assert_called_once()
+        fake.assert_called_once()
+        body = path.read_text(encoding="utf-8")
+        self.assertEqual(brainlib.read_frontmatter(path)["model_readings"], ["slide 2", "slide 3"])
+        self.assertLess(body.index("**[slide 4]**"), body.index("**[slide 2]** (model reading) Model"))
+        quote = "Model read the page Large."
+        self.assertIn(f"**[slide 2]** (model reading) {quote}", body)
+        self.assertIn("**[slide 3]** (model reading) Model read the page Small.", body)
+        errors = []
+        check_wiki.check_cite(self.brain, rel, "slide 2", quote, "fixture", errors)
+        self.assertEqual(len(errors), 1)
+        from verify_eval_quotes import quote_source_text
+        corpus = quote_source_text(path)
+        self.assertIn(code_quote.lower(), corpus)
+        self.assertNotIn(quote.lower(), corpus)
+
+    def test_office_fallback_keeps_original_capture_name_and_bytes(self):
+        pptx = self.optional("pptx")
+        docx_src = self.make_office_docx("office.docx", textbox=True, text="")
+        pptx_src = self.root / "office.pptx"
+        presentation = pptx.Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        slide.shapes.add_textbox(0, 0, 1000000, 100000).text = "A slide of code text."
+        slide.shapes.add_picture(self.office_picture(), 0, 0, presentation.slide_width, presentation.slide_height)
+        presentation.save(pptx_src)
+        fake, get = self.fake_pdf_provider()
+        for missing in ("key", "converter", "sandbox"):
+            if missing == "key":
+                os.environ.pop("OPENAI_API_KEY")
+            else:
+                os.environ["OPENAI_API_KEY"] = "offline-test"
+            for src, parser, body in (
+                (docx_src, "local:python-docx", ""),
+                (pptx_src, docs.PPTX_PARSER, "**[slide 1]** A slide of code text.\n"),
+            ):
+                with self.subTest(missing=missing, suffix=src.suffix):
+                    slug = f"{src.suffix[1:]}-{missing}"
+                    bin_paths = {"soffice": "/bin/soffice"} if missing == "sandbox" else {}
+                    for _ in range(2):  # the second run reuses the code-only capture and still warns
+                        with patch.object(docs.sys, "platform", "linux"), patch.object(
+                            docs, "which", side_effect=bin_paths.get
+                        ), patch.object(docs.subprocess, "run") as run, patch(
+                            "sys.stderr", new_callable=io.StringIO
+                        ) as err:
+                            path = docs.capture("standards", src, slug=slug)
+                        run.assert_not_called()
+                        warning, = err.getvalue().splitlines()
+                        self.assertIn({"key": "OPENAI_API_KEY is not set", "converter": "soffice is not available",
+                                       "sandbox": "no supported network sandbox is available"}[missing], warning)
+                    source_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+                    parser_hash = hashlib.sha256(parser.encode()).hexdigest()[:12]
+                    self.assertEqual(path.name, f"doc-{slug}-{source_hash[:12]}-{parser_hash}.md")
+                    expected = lr.render_front({
+                        "source_id": f"doc-{slug}", "publisher": "standards", "title": src.stem, "kind": "doc",
+                        "file": src.name, "method": "document", "parser": parser,
+                        "source_sha256": source_hash, "captured": dt.date.today().isoformat(),
+                    }) + body
+                    self.assertEqual(path.read_bytes(), expected.encode("utf-8"))
+        fake.assert_not_called()
+        get.assert_not_called()
+
+    def test_office_converter_uses_network_sandbox_and_cleans_up(self):
+        src = self.root / "slides.pptx"
+        paths = {"soffice": "/bin/soffice", "bwrap": "/bin/bwrap"}
+
+        def convert(command, **kwargs):
+            scratch = kwargs["cwd"]
+            self.assertEqual(command[:8], ["/bin/bwrap", "--unshare-net", "--bind", "/", "/",
+                                          "--die-with-parent", "--", "/bin/soffice"])
+            self.assertEqual(command[8], f"-env:UserInstallation={(scratch / 'profile').as_uri()}")
+            self.assertIn('"ExportHiddenSlides"', command[command.index("--convert-to") + 1])
+            self.assertEqual(pathlib.Path(command[-1]).read_bytes(), b"office bytes")
+            self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
+            self.assertEqual(kwargs["timeout"], docs.OFFICE_CONVERSION_TIMEOUT)
+            pathlib.Path(command[-2], "input.pdf").write_bytes(b"converted")
+
+        self.fake_pdf_provider()
+        with patch.object(docs.sys, "platform", "linux"), patch.object(docs, "which", side_effect=paths.get), \
+                patch.object(docs.subprocess, "run", side_effect=convert) as run:
+            self.assertEqual(docs.convert_office_pdf(src, b"office bytes", self.root), b"converted")
+        self.assertFalse(run.call_args.kwargs["cwd"].exists())
 
     def test_xlsx_cells_and_quoted_sheet_names(self):
         openpyxl = self.optional("openpyxl")

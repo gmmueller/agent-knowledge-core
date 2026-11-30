@@ -15,6 +15,7 @@ import re
 from shutil import which
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from types import FunctionType
 from urllib.parse import quote
 
@@ -35,6 +36,11 @@ PDF_MIN_TEXT_CHARS = 20
 PDF_IMAGE_AREA_FRACTION = 0.6
 PDF_MAX_SLICE_PAGES = 50
 PDF_MAX_SLICE_BYTES = 32 * 1024 * 1024
+DOCX_PICTURE_MIN_AREA = 12 * 914400**2  # 12 square inches in document units
+STYLE_UNITS = {"pt": 12700, "in": 914400, "cm": 360000, "mm": 36000, "px": 9525}  # document units per unit
+PPTX_PICTURE_MIN_AREA_FRACTION = 0.6
+PPTX_PICTURE_MIN_TEXT_CHARS = 20
+OFFICE_CONVERSION_TIMEOUT = 60
 PDF_MODEL_DEFAULT = "gpt-6.1-terra"
 PDF_MODEL_INSTRUCTIONS = (
     "Read each PDF page in full. Copy visible text in reading order, including labels and table entries. "
@@ -55,6 +61,7 @@ class CaptureResult:
     untraced: tuple[str, ...] = ()
     model_readings: tuple[str, ...] = ()
     incomplete: bool = False
+    supplemental_blocks: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -68,6 +75,7 @@ class Adapter:
     record_metadata: bool = False
     key_env: str | None = None
     traced: bool = False
+    fallback_key: str | None = None
 
     def matches(self, suffix, content):
         return (self.extensions is None or suffix in self.extensions) and (
@@ -197,15 +205,70 @@ def paragraph_blocks(paragraphs, parser):
     return CaptureResult(blocks, parser)
 
 
-def docx_blocks(src, content):
+def docx_needs_model(document):
+    from docx.opc.part import XmlPart
+    from docx.oxml.ns import qn
+
+    for part in document.part.package.parts:
+        if not isinstance(part, XmlPart):
+            continue
+        if next(part.element.iter(qn("w:txbxContent")), None) is not None:
+            return True
+        for drawing in part.element.iter(qn("wp:inline"), qn("wp:anchor")):
+            extent = drawing.find(qn("wp:extent"))
+            if extent is not None and next(drawing.iter(qn("pic:pic")), None) is not None:
+                try:
+                    width, height = int(extent.get("cx", "0")), int(extent.get("cy", "0"))
+                except ValueError:
+                    continue
+                if width > 0 and height > 0 and width * height >= DOCX_PICTURE_MIN_AREA:
+                    return True
+        for image in part.element.iter("{urn:schemas-microsoft-com:vml}imagedata"):
+            # Older Word pictures give their size in the style attribute of the parent shape.
+            size = {name.lower(): float(number) * STYLE_UNITS[unit.lower()] for name, number, unit in re.findall(
+                r"(?:^|;)\s*(width|height)\s*:\s*([\d.]+)\s*(pt|in|cm|mm|px)", image.getparent().get("style", ""), re.I)}
+            if size.get("width", 0) * size.get("height", 0) >= DOCX_PICTURE_MIN_AREA:
+                return True
+    return False
+
+
+def docx_blocks(src, content, *, with_model=None):
     document = dependency("python-docx").Document(io.BytesIO(content))
-    return paragraph_blocks(docx_paragraphs(document), "local:python-docx")
+    quick = paragraph_blocks(docx_paragraphs(document), "local:python-docx")
+    return with_model(quick, None) if with_model and docx_needs_model(document) else quick
 
 
-def pptx_blocks(src, content):
-    slides = dependency("python-pptx").Presentation(io.BytesIO(content)).slides
-    blocks = [(f"slide {i}", "\n".join(slide_text(slide.shapes))) for i, slide in enumerate(slides, 1)]
-    return CaptureResult(blocks, PPTX_PARSER)
+def pptx_picture_areas(shapes):
+    from pptx.shapes.group import GroupShape
+    from pptx.shapes.picture import Picture
+
+    for shape in shapes:
+        if isinstance(shape, Picture):
+            yield (shape.width or 0) * (shape.height or 0)
+        elif isinstance(shape, GroupShape):
+            transform = shape.element.xfrm
+            child_size = transform.chExt if transform is not None else None
+            child_area = child_size.cx * child_size.cy if child_size is not None else 0
+            scale = shape.width * shape.height / child_area if child_area else 1
+            yield from (area * scale for area in pptx_picture_areas(shape.shapes))
+
+
+def pptx_blocks(src, content, *, with_model=None):
+    presentation = dependency("python-pptx").Presentation(io.BytesIO(content))
+    blocks, pages = [], []
+    slide_area = (presentation.slide_width or 0) * (presentation.slide_height or 0)
+    minimum = slide_area * PPTX_PICTURE_MIN_AREA_FRACTION
+    for index, slide in enumerate(presentation.slides):
+        text = "\n".join(slide_text(slide.shapes))
+        blocks.append((f"slide {index + 1}", text))
+        if with_model:
+            short = len(lr.clean_field(text)) < PPTX_PICTURE_MIN_TEXT_CHARS
+            # A slide's own picture background covers the whole slide.
+            background = [slide_area] if slide.element.xpath("./p:cSld/p:bg/p:bgPr/a:blipFill") else []
+            if any(short or (minimum and area >= minimum) for area in [*pptx_picture_areas(slide.shapes), *background]):
+                pages.append(index)
+    quick = CaptureResult(blocks, PPTX_PARSER)
+    return with_model(quick, pages) if pages else quick
 
 
 def xlsx_blocks(src, content):
@@ -243,7 +306,7 @@ TEXT_DEFAULT = Adapter("text", 1, None, "local:text", default_text_blocks, recor
 def builtin_adapters(workspace):
     pdf_key = "local:pypdf+tesseract" if which("tesseract") else "local:pypdf"
     return [
-        pdf_model_adapter(workspace, pdf_key),
+        *pdf_model_adapters(workspace, pdf_key),
         Adapter("pypdf", 1, (".pdf",), pdf_key, pdf_blocks),
         Adapter("python-docx", 1, (".docx",), "local:python-docx", docx_blocks),
         Adapter("python-pptx", 2, (".pptx",), PPTX_PARSER, pptx_blocks),
@@ -451,18 +514,20 @@ def read_pdf_slice(provider, model, content, count):
     return readings
 
 
-def pdf_model_blocks(src, content, workspace, quick, model, cache_key, check_model):
-    image_pages = large_image_pages(content)
-    # Without the image detector the capture is partial, so a run with the detector installed redoes it.
-    quick.incomplete |= image_pages is None
-    image_pages = image_pages or set()
-    indices = [index for index, (_, text) in enumerate(quick.blocks)
-               if index in image_pages or len(text) < PDF_MIN_TEXT_CHARS]
+def pdf_model_blocks(src, content, workspace, quick, model, cache_key, check_model, *, indices=None, reader=None):
+    if indices is None:
+        image_pages = large_image_pages(content)
+        # Without the image detector the capture is partial, so a run with the detector installed redoes it.
+        quick.incomplete |= image_pages is None
+        image_pages = image_pages or set()
+        indices = [index for index, (_, text) in enumerate(quick.blocks)
+                   if index in image_pages or len(text) < PDF_MIN_TEXT_CHARS]
     if not indices:
         return quick
 
     pypdf = dependency("pypdf")
-    reader = pypdf.PdfReader(io.BytesIO(content))
+    if reader is None:
+        reader = pypdf.PdfReader(io.BytesIO(content))
     cache = workspace / ".secrets" / "pdf-page-readings"
     readings, pending, failed = {}, [], {}
 
@@ -514,7 +579,7 @@ def pdf_model_blocks(src, content, workspace, quick, model, cache_key, check_mod
             try:
                 brainlib.atomic_write(path, json.dumps(text))
             except OSError:
-                quick.warnings += (f"p. {index + 1}: could not cache the model reading",)
+                quick.warnings += (f"{quick.blocks[index][0]}: could not cache the model reading",)
 
     batch, size = [], 0
     for entry in pending:
@@ -535,17 +600,87 @@ def pdf_model_blocks(src, content, workspace, quick, model, cache_key, check_mod
     if readings:
         quick.parser += f"+model:openai:{model}"
     quick.model_readings = tuple(labels)
-    quick.warnings += tuple(f"p. {index + 1}: PDF model reading failed ({reason}); using quick text"
+    quick.warnings += tuple(f"{quick.blocks[index][0]}: PDF model reading failed ({reason}); using quick text"
                             for index, reason in sorted(failed.items()))
     quick.incomplete |= bool(failed)
     return quick
 
 
-def pdf_model_adapter(workspace, pdf_key):
+def convert_office_pdf(src, content, workspace):
+    soffice = which("soffice")
+    if not soffice:
+        raise ValueError("soffice is not available")
+    sandboxes = []
+    if sys.platform == "linux":
+        if bwrap := which("bwrap"):
+            sandboxes.append([bwrap, "--unshare-net", "--bind", "/", "/", "--die-with-parent", "--"])
+        if unshare := which("unshare"):
+            sandboxes.append([unshare, "-rn", "--pid", "--fork", "--kill-child", "--"])
+    elif sys.platform == "darwin" and (sandbox := which("sandbox-exec")):
+        sandboxes.append([sandbox, "-p", "(version 1) (allow default) (deny network*)"])
+    if not sandboxes:
+        raise ValueError("no supported network sandbox is available")
+
+    suffix = src.suffix.lower()
+    pdf_format = "pdf"
+    if suffix == ".pptx":
+        pdf_format = 'pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"}}'
+    env = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL") if name in os.environ}
+    for sandbox in sandboxes:
+        with TemporaryDirectory(dir=brainlib.workspace_secrets(workspace)) as folder:
+            scratch = pathlib.Path(folder)
+            input_file = scratch / f"input{suffix}"
+            input_file.write_bytes(content)
+            profile = (scratch / "profile").as_uri()
+            output = scratch / "output"
+            output.mkdir()
+            try:
+                subprocess.run([*sandbox, soffice, f"-env:UserInstallation={profile}", "--headless",
+                                "--convert-to", pdf_format, "--outdir", str(output), str(input_file)],
+                               cwd=scratch, env=env, input=b"", capture_output=True,
+                               check=True, timeout=OFFICE_CONVERSION_TIMEOUT)
+                return (output / "input.pdf").read_bytes()
+            except subprocess.TimeoutExpired:
+                raise ValueError("sandboxed soffice conversion timed out") from None
+            except (OSError, subprocess.CalledProcessError):
+                continue
+    raise ValueError("sandboxed soffice conversion failed")
+
+
+def office_model_blocks(src, content, workspace, quick, indices, model, cache_key, check_model):
+    try:
+        pdf = convert_office_pdf(src, content, workspace)
+        pypdf = dependency("pypdf")
+        try:
+            reader = pypdf.PdfReader(io.BytesIO(pdf))
+            count = len(reader.pages)
+        except pypdf.errors.PyPdfError:
+            raise ValueError("soffice did not produce a readable PDF") from None
+        if not count or (indices is not None and count != len(quick.blocks)):
+            raise ValueError("converted PDF page count does not match the document")
+    except (OSError, ValueError) as exc:
+        quick.warnings += (f"Office model pass skipped: {exc}; using code text",)
+        return quick
+
+    # DOCX has no reliable page mapping before layout. PPTX exports one page per slide.
+    labels = [f"p. {i}" for i in range(1, count + 1)] if indices is None else [label for label, _ in quick.blocks]
+    converted = CaptureResult([(label, "") for label in labels], quick.parser)
+    if indices is None:
+        indices = range(count)
+    result = pdf_model_blocks(src, pdf, workspace, converted, model, cache_key, check_model,
+                              indices=indices, reader=reader)
+    quick.parser = result.parser
+    quick.supplemental_blocks = tuple((label, text) for label, text in result.blocks if text)
+    quick.incomplete = result.incomplete
+    quick.warnings += result.warnings
+    return quick
+
+
+def pdf_model_adapters(workspace, pdf_key):
     model = os.environ.get("OPENAI_PDF_MODEL", "").strip() or PDF_MODEL_DEFAULT
     base_url = openai_base_url()
     cache_key = json.dumps(["openai", base_url, model, PDF_MODEL_INSTRUCTIONS]).encode("utf-8")
-    parser_key = f"{pdf_key}+pdf-model:1:{hashlib.sha256(cache_key).hexdigest()}"
+    model_hash = hashlib.sha256(cache_key).hexdigest()
     available = None
 
     def check_model(src):
@@ -565,11 +700,22 @@ def pdf_model_adapter(workspace, pdf_key):
                 print(f"warning: {src.name}: PDF model {model} is unavailable; using quick text", file=sys.stderr)
         return available
 
-    def read(src, content, following):
+    def read_pdf(src, content, following):
         quick = pdf_blocks(src, content)
         return pdf_model_blocks(src, content, workspace, quick, model, cache_key, check_model)
 
-    return Adapter("PDF model pass", 1, (".pdf",), parser_key, read, key_env="OPENAI_API_KEY")
+    def read_office(src, content, following):
+        local = docx_blocks if src.suffix.lower() == ".docx" else pptx_blocks
+        return local(src, content, with_model=lambda quick, indices: office_model_blocks(
+            src, content, workspace, quick, indices, model, cache_key, check_model))
+
+    return [
+        Adapter("PDF model pass", 1, (".pdf",), f"{pdf_key}+pdf-model:1:{model_hash}",
+                read_pdf, key_env="OPENAI_API_KEY"),
+        *(Adapter("Office model pass", 1, (suffix,), f"{key}+office-model:1:{model_hash}",
+                  read_office, key_env="OPENAI_API_KEY", fallback_key=key)
+          for suffix, key in ((".docx", "local:python-docx"), (".pptx", PPTX_PARSER))),
+    ]
 
 
 def read_agent(src, content, following, *, name, provider, model, instructions, count_check):
@@ -703,7 +849,7 @@ def matching_adapter(src, content, adapters):
         if not adapter.matches(suffix, content):
             continue
         if adapter.key_env is None or os.environ.get(adapter.key_env):
-            return index, adapter
+            return index, adapter, warned
         if not warned:
             print(f"warning: {src.name}: {adapter.name} skipped: {adapter.key_env} is not set", file=sys.stderr)
             warned = True
@@ -753,7 +899,7 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
     extension = lr.slugify(suffix[1:]) if suffix else ""
     identity = f"doc-{slug}" if slug else f"doc-{lr.slugify(src.stem)}-{extension}-{source_hash[:12]}"
     capture_key = f"{identity}-{source_hash[:12]}" if slug else identity
-    index, adapter = matching_adapter(src, content, adapters)
+    index, adapter, warned = matching_adapter(src, content, adapters)
     if slug and adapter is TEXT_DEFAULT:
         # The fallback shares the built-in text key but records its own metadata.
         capture_key += f"-{extension}"
@@ -770,6 +916,13 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
         parsed = adapter.read(src, content)
     else:
         parsed = adapter.read(src, content, adapters[index + 1:])
+    for warning in parsed.warnings:
+        print(f"warning: {src.name}: {warning}", file=sys.stderr)
+    if adapter.fallback_key and parsed.parser == adapter.fallback_key and not parsed.incomplete:
+        parser_hash = hashlib.sha256(adapter.fallback_key.encode("utf-8")).hexdigest()[:12]
+        target = target.with_name(f"{capture_key}-{parser_hash}.md")
+        if reuse_capture(publisher, raw, target, source_hash, identity):
+            return target
     untraced = set(parsed.untraced)
     labels = {label: " (model reading, untraced)" if label in untraced else " (model reading)"
               for label in parsed.model_readings}
@@ -784,14 +937,17 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
         front["items"] = parsed.items
     if parsed.untraced:
         front["untraced"] = list(parsed.untraced)
-    if "+model:openai:" in parser and labels:
-        front["model_readings"] = list(labels)
-    body = "\n".join(f"**[{label}]**{labels.get(label, '')} {lr.clean_field(text.replace(chr(0), '�'))}\n"
-                     for label, text in blocks)
-    if not any(text.strip() for _, text in blocks):
+    supplemental = parsed.supplemental_blocks
+    model_labels = [*labels, *(label for label, _ in supplemental)]
+    if "+model:openai:" in parser and model_labels:
+        front["model_readings"] = model_labels
+    entries = [(label, labels.get(label, ""), text) for label, text in blocks]
+    entries.extend((label, " (model reading)", text) for label, text in supplemental)
+    body = "\n".join(f"**[{label}]**{marker} {lr.clean_field(text.replace(chr(0), '�'))}\n"
+                     for label, marker, text in entries)
+    office_warning = suffix in (".docx", ".pptx") and (warned or parsed.warnings)
+    if not office_warning and not any(text.strip() for _, _, text in entries):
         print(f"warning: {src.name}: captured no text", file=sys.stderr)
-    for warning in parsed.warnings:
-        print(f"warning: {src.name}: {warning}", file=sys.stderr)
     if parsed.incomplete:
         # Use a separate immutable capture so the same input can retry failed pages later.
         partial_hash = hashlib.sha256(f"{parser}\n{body}".encode("utf-8")).hexdigest()[:12]
@@ -806,7 +962,7 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
     rel = target.relative_to(lr.ROOT)
     with (lr.pub_dir(publisher) / "crawl-log.md").open("a", encoding="utf-8") as log:
         log.write(f"- {dt.datetime.now().isoformat(timespec='seconds')} fetched: {rel.as_posix()} ({parser})\n")
-    print(f"wrote {rel.as_posix()} ({len(blocks)} blocks, {parser})")
+    print(f"wrote {rel.as_posix()} ({len(entries)} blocks, {parser})")
     return target
 
 
