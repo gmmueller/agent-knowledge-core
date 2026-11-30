@@ -17,7 +17,8 @@ from reference_sources import enabled as reference_mode
 def quote_source_text(path):
     text = path.read_text(encoding="utf-8")
     if "(model reading" in text:
-        front, _ = brainlib.split_frontmatter(text)
+        # Model text, and item labels the model wrote into frontmatter, are not source evidence.
+        front, text = brainlib.split_frontmatter(text)
         text = document_locators.without_model_readings(text, front)
     return cw.norm(text).lower()
 

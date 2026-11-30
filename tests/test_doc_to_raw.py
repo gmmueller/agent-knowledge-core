@@ -459,6 +459,21 @@ class DocumentCapture(unittest.TestCase):
             self.assertEqual(len(errors), 1)
         fake.assert_called_once()
 
+    def test_agent_item_labels_do_not_count_as_quote_sources(self):
+        src = self.root / "pear.recipe"
+        src.write_bytes(b"recipe\n")
+        self.write_agent()
+        label = "a ripe pear picked in late autumn"
+        self.fake_provider([{"at": "¶1", "text": "recipe"}], [{"label": label, "at": "¶1"}])
+        docs.capture("standards", src)
+        answers = self.root / "answers.md"
+        brainlib.write_text(answers, f'"{label}"\n')
+        result = subprocess.run([sys.executable, "-X", "utf8", "-I", str(TOOLS / "verify_eval_quotes.py"),
+                                 "--brain", str(self.brain), str(answers)],
+                                capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("1 not found", result.stdout)
+
     def test_agent_recaptures_when_the_api_endpoint_changes(self):
         src = self.root / "pear.recipe"
         src.write_bytes(b"recipe\n")
