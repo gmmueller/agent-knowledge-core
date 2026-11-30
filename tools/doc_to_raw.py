@@ -1,5 +1,6 @@
 """Capture local documents into the shared library. See docs/documents.md."""
 import argparse
+from dataclasses import dataclass
 import datetime as dt
 import hashlib
 import importlib
@@ -10,6 +11,9 @@ import re
 from shutil import which
 import subprocess
 import sys
+from types import FunctionType
+
+import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import brainlib
@@ -23,6 +27,35 @@ PACKAGES = {"python-docx": "docx", "python-pptx": "pptx", "beautifulsoup4": "bs4
 PPTX_PARSER = "local:python-pptx:2"
 LABELS = {".pdf": r"p\. [1-9]\d*", ".pptx": r"slide [1-9]\d*",
           ".xlsx": rf"(?:sheet [1-9]\d* row [1-9]\d*|{locators.SHEET_CELL})"}
+
+
+@dataclass
+class CaptureResult:
+    blocks: list[tuple[str, str]]
+    parser: str
+    items: list[dict[str, str]] | None = None
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass
+class Adapter:
+    name: str
+    version: str | int
+    extensions: tuple[str, ...] | None
+    parser_key: str
+    read: FunctionType
+    content_check: re.Pattern[str] | None = None
+    record_metadata: bool = False
+
+    def matches(self, suffix, content):
+        return (self.extensions is None or suffix in self.extensions) and (
+            self.content_check is None
+            or self.content_check.search(content[:65536].decode("utf-8", errors="replace")) is not None
+        )
+
+
+class BinaryWithoutAdapter(ValueError):
+    pass
 
 
 def dependency(package):
@@ -59,7 +92,7 @@ def pdf_blocks(src, content):
     finally:
         if renderer is not None:
             renderer.close()
-    return blocks, "local:pypdf+tesseract" if used_ocr else "local:pypdf"
+    return CaptureResult(blocks, "local:pypdf+tesseract" if used_ocr else "local:pypdf")
 
 
 def docx_paragraphs(container):
@@ -137,50 +170,90 @@ def html_paragraphs(parser, content):
     return re.split(r"\n[ \t]*\n", soup.get_text())
 
 
-def local_blocks(src, content):
-    suffix = src.suffix.lower()
-    package = FORMATS[suffix]
-    if suffix == ".pdf":
-        return pdf_blocks(src, content)
-    stream = io.BytesIO(content)
-    if suffix == ".pptx":
-        slides = dependency(package).Presentation(stream).slides
-        blocks = [(f"slide {i}", "\n".join(slide_text(slide.shapes))) for i, slide in enumerate(slides, 1)]
-        return blocks, PPTX_PARSER
-    elif suffix == ".xlsx":
-        workbook = dependency(package).load_workbook(stream, read_only=True)
-        try:
-            blocks = [(locators.cell(sheet.title, cell.coordinate), str(cell.value))
-                      for sheet in workbook.worksheets for row in sheet.iter_rows() for cell in row
-                      if cell.value is not None]
-        finally:
-            workbook.close()
-    else:
-        if suffix == ".docx":
-            paragraphs = docx_paragraphs(dependency(package).Document(stream))
-        elif suffix in {".html", ".htm"}:
-            paragraphs = html_paragraphs(dependency(package), content)
-        else:
-            paragraphs = re.split(r"\n[ \t]*\n", content.decode("utf-8-sig").replace("\r\n", "\n"))
-        blocks = [(f"¶{i}", paragraph) for i, paragraph in enumerate((p for p in paragraphs if p.strip()), 1)]
-    return blocks, f"local:{package}"
+def paragraph_blocks(paragraphs, parser):
+    blocks = [(f"¶{i}", paragraph) for i, paragraph in enumerate((p for p in paragraphs if p.strip()), 1)]
+    return CaptureResult(blocks, parser)
+
+
+def docx_blocks(src, content):
+    document = dependency("python-docx").Document(io.BytesIO(content))
+    return paragraph_blocks(docx_paragraphs(document), "local:python-docx")
+
+
+def pptx_blocks(src, content):
+    slides = dependency("python-pptx").Presentation(io.BytesIO(content)).slides
+    blocks = [(f"slide {i}", "\n".join(slide_text(slide.shapes))) for i, slide in enumerate(slides, 1)]
+    return CaptureResult(blocks, PPTX_PARSER)
+
+
+def xlsx_blocks(src, content):
+    workbook = dependency("openpyxl").load_workbook(io.BytesIO(content), read_only=True)
+    try:
+        blocks = [(locators.cell(sheet.title, cell.coordinate), str(cell.value))
+                  for sheet in workbook.worksheets for row in sheet.iter_rows() for cell in row
+                  if cell.value is not None]
+    finally:
+        workbook.close()
+    return CaptureResult(blocks, "local:openpyxl")
+
+
+def html_blocks(src, content):
+    return paragraph_blocks(html_paragraphs(dependency("beautifulsoup4"), content), "local:beautifulsoup4")
+
+
+def text_blocks(src, content):
+    paragraphs = re.split(r"\n[ \t]*\n", content.decode("utf-8-sig").replace("\r\n", "\n"))
+    return paragraph_blocks(paragraphs, "local:text")
+
+
+def default_text_blocks(src, content):
+    try:
+        if b"\0" not in content:
+            return text_blocks(src, content)
+    except UnicodeDecodeError:
+        pass
+    raise BinaryWithoutAdapter(f"refused {src.name}: binary file with no capture adapter")
+
+
+TEXT_DEFAULT = Adapter("text", 1, None, "local:text", default_text_blocks, record_metadata=True)
+
+
+def builtin_adapters():
+    pdf_key = "local:pypdf+tesseract" if which("tesseract") else "local:pypdf"
+    return [
+        Adapter("pypdf", 1, (".pdf",), pdf_key, pdf_blocks),
+        Adapter("python-docx", 1, (".docx",), "local:python-docx", docx_blocks),
+        Adapter("python-pptx", 2, (".pptx",), PPTX_PARSER, pptx_blocks),
+        Adapter("openpyxl", 1, (".xlsx",), "local:openpyxl", xlsx_blocks),
+        Adapter("beautifulsoup4", 1, (".html", ".htm"), "local:beautifulsoup4", html_blocks),
+        Adapter("text", 1, (".txt", ".md"), "local:text", text_blocks),
+    ]
+
+
+def valid_command(command):
+    return isinstance(command, list) and command and all(isinstance(arg, str) and arg for arg in command)
 
 
 def model_config(workspace):
     config = (brainlib.load_yaml(workspace / "workspace.yaml") or {}).get("doc_parser") or {}
     command, model = config.get("command"), config.get("model")
-    if not (isinstance(command, list) and command and all(isinstance(arg, str) and arg for arg in command)
-            and isinstance(model, str) and model.strip()):
+    if not (valid_command(command) and isinstance(model, str) and model.strip()):
         raise ValueError("--backend model requires doc_parser.command (argument list) and doc_parser.model in workspace.yaml")
     return command, model
 
 
 def model_blocks(src, config):
+    result = command_blocks(src, config, legacy=True)
+    return result.blocks, result.parser
+
+
+def command_blocks(src, config, *, legacy=False):
     command, model = config
     # The command receives an absolute path. The owner configures the parser, including any provider access.
     result = subprocess.run([*command, str(src)], capture_output=True, check=True, timeout=300)
     try:
-        rows = json.loads(result.stdout)["blocks"]
+        payload = json.loads(result.stdout)
+        rows = payload["blocks"]
     except (ValueError, KeyError, TypeError) as exc:
         raise ValueError("document parser must return a JSON object containing a blocks array") from exc
     if not isinstance(rows, list) or not rows:
@@ -196,21 +269,105 @@ def model_blocks(src, config):
             raise ValueError(f"invalid or duplicate document parser locator: {label!r}")
         seen.add(label)
         blocks.append((label, row["text"]))
-    return blocks, f"model:{model}"
+    parsed = CaptureResult(blocks, f"model:{model}")
+    if legacy:
+        return parsed
+    if "items" in payload:
+        rows = payload["items"]
+        if not isinstance(rows, list):
+            raise ValueError("document parser items must be a JSON array")
+        parsed.items = []
+        for row in rows:
+            if (not isinstance(row, dict) or not isinstance(row.get("label"), str)
+                    or not isinstance(row.get("at"), str)):
+                raise ValueError("each document parser item must have string label and at fields")
+            at = locators.normalize(row["at"])
+            if at not in seen:
+                raise ValueError(f"document parser item refers to an unknown block: {at!r}")
+            parsed.items.append({"label": row["label"], "at": at})
+    warnings = payload.get("warnings", [])
+    if not isinstance(warnings, list) or not all(isinstance(warning, str) for warning in warnings):
+        raise ValueError("document parser warnings must be a JSON array of strings")
+    parsed.warnings = tuple(warnings)
+    return parsed
 
 
-def capture(publisher, src, *, config=None, slug=None, published=None):
+def read_command(src, config, content, *, legacy=False):
+    if legacy:
+        blocks, parser = model_blocks(src, config)
+        result = CaptureResult(blocks, parser)
+    else:
+        result = command_blocks(src, config)
+    if src.read_bytes() != content:
+        raise ValueError(f"input changed during parsing: {src.name}")
+    return result
+
+
+def load_adapter(path):
+    try:
+        data = brainlib.load_yaml(path)
+        if not isinstance(data, dict) or data.get("kind") != "command":
+            raise ValueError("kind must be command")
+        version = data.get("version")
+        if not ((isinstance(version, str) and version.strip()) or type(version) is int):
+            raise ValueError("version must be a non-empty string or an integer")
+        extensions = data.get("extensions")
+        if not (isinstance(extensions, list) and extensions and all(
+                isinstance(ext, str) and re.fullmatch(r"\.[^./\\\s]+", ext) for ext in extensions)):
+            raise ValueError("extensions must be a list of suffixes starting with a dot")
+        pattern = data.get("content_check")
+        if "content_check" in data and not isinstance(pattern, str):
+            raise ValueError("content_check must be a regular expression string")
+        check = re.compile(pattern) if pattern is not None else None
+        command = data.get("command")
+        if not valid_command(command):
+            raise ValueError("command must be a non-empty argument list")
+        model = data.get("model")
+        if "model" in data and not (isinstance(model, str) and model.strip()):
+            raise ValueError("model must be a non-empty string")
+    except (OSError, ValueError, re.error, yaml.YAMLError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    name = path.parent.name
+    key = json.dumps(dict(name=name, kind="command", version=version, command=command, model=model),
+                     sort_keys=True, separators=(",", ":"))
+    return Adapter(name, version, tuple(ext.lower() for ext in extensions), key,
+                   lambda src, content: read_command(src, (command, model or name), content),
+                   content_check=check, record_metadata=True)
+
+
+def capture_adapters(workspace, config):
+    if config is not None:
+        return [Adapter("model", 1, None, json.dumps(config),
+                        lambda src, content: read_command(src, config, content, legacy=True))]
+    paths = sorted((workspace / "capture-adapters").glob("*/adapter.yaml"), key=lambda path: path.parent.name)
+    return [*(load_adapter(path) for path in paths), *builtin_adapters(), TEXT_DEFAULT]
+
+
+def write_adapter_raw(path, front, body):
+    # The shared raw writer's frontmatter renderer only supports lists of scalars.
+    with brainlib.file_lock(path):
+        if path.exists():
+            raise FileExistsError(f"refusing to overwrite raw file: {path.relative_to(lr.ROOT)}")
+        front["captured"] = dt.date.today().isoformat()
+        metadata = yaml.safe_dump(front, allow_unicode=True, sort_keys=False)
+        brainlib.atomic_write(path, f"---\n{metadata}---\n\n{body}")
+        raw_guard.record_capture(path)
+
+
+def capture(publisher, src, *, config=None, slug=None, published=None, adapters=None):
     content = src.read_bytes()
     source_hash = hashlib.sha256(content).hexdigest()
     suffix = src.suffix.lower()
-    identity = f"doc-{slug}" if slug else f"doc-{lr.slugify(src.stem)}-{suffix[1:]}-{source_hash[:12]}"
+    extension = lr.slugify(suffix[1:]) if suffix else ""
+    identity = f"doc-{slug}" if slug else f"doc-{lr.slugify(src.stem)}-{extension}-{source_hash[:12]}"
     capture_key = f"{identity}-{source_hash[:12]}" if slug else identity
-    parser_key = json.dumps(config) if config is not None else f"local:{FORMATS[suffix]}"
-    if config is None and suffix == ".pptx":
-        parser_key = PPTX_PARSER
-    if config is None and suffix == ".pdf" and which("tesseract"):
-        parser_key += "+tesseract"
-    parser_hash = hashlib.sha256(parser_key.encode("utf-8")).hexdigest()[:12]
+    if adapters is None:
+        adapters = capture_adapters(lr.ROOT, config)
+    adapter = next(adapter for adapter in adapters if adapter.matches(suffix, content))
+    if slug and adapter is TEXT_DEFAULT:
+        # The fallback shares the built-in text key but records its own metadata.
+        capture_key += f"-{extension}"
+    parser_hash = hashlib.sha256(adapter.parser_key.encode("utf-8")).hexdigest()[:12]
     raw = lr.pub_dir(publisher) / "raw"
     target = raw / "doc" / f"{capture_key}-{parser_hash}.md"
     if target.exists():
@@ -225,21 +382,26 @@ def capture(publisher, src, *, config=None, slug=None, published=None):
                                             published=front.get("published"))])
         print(f"already captured {target.relative_to(lr.ROOT).as_posix()}")
         return target
-    if config is None:
-        blocks, parser = local_blocks(src, content)
-    else:
-        blocks, parser = model_blocks(src, config)
-        if hashlib.sha256(src.read_bytes()).hexdigest() != source_hash:
-            raise ValueError(f"input changed during parsing: {src.name}")
+    parsed = adapter.read(src, content)
+    blocks, parser = parsed.blocks, parsed.parser
     front = {"source_id": identity, "publisher": publisher, "title": src.stem, "kind": "doc", "file": src.name,
              "method": "document", "parser": parser, "source_sha256": source_hash}
     if published:
         front["published"] = published
+    if adapter.record_metadata:
+        front.update(adapter=adapter.name, adapter_version=adapter.version)
+    if parsed.items is not None:
+        front["items"] = parsed.items
     body = "\n".join(f"**[{label}]** {lr.clean_field(text.replace(chr(0), '�'))}\n"
                      for label, text in blocks)
     if not any(text.strip() for _, text in blocks):
         print(f"warning: {src.name}: captured no text", file=sys.stderr)
-    lr.write_raw(target, front, body)
+    for warning in parsed.warnings:
+        print(f"warning: {src.name}: {warning}", file=sys.stderr)
+    if adapter.record_metadata:
+        write_adapter_raw(target, front, body)
+    else:
+        lr.write_raw(target, front, body)
     lr.merge_catalogue(publisher, [dict(id=identity, kind="doc", title=src.stem, published=published)])
     rel = target.relative_to(lr.ROOT)
     with (lr.pub_dir(publisher) / "crawl-log.md").open("a", encoding="utf-8") as log:
@@ -263,25 +425,33 @@ def main():
     for path in args.paths:
         path = path.expanduser().resolve()
         if path.is_dir():
-            inputs.update(p for p in brainlib.iter_files(path) if p.suffix.lower() in FORMATS)
-        elif path.is_file() and path.suffix.lower() in FORMATS:
+            inputs.update(brainlib.iter_files(path))
+        elif path.is_file():
             inputs.add(path)
         else:
-            ap.error(f"missing file or unsupported format: {path}")
+            ap.error(f"missing file: {path}")
     if not inputs:
-        ap.error("no supported documents found")
+        ap.error("no documents found")
     if args.slug and (len(inputs) != 1 or len(args.slug) > 60
                       or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.slug)):
         ap.error("--slug requires one input file and a kebab-case slug of up to 60 characters")
     lr.init(args.workspace)
+    refused = False
     try:
         config = model_config(lr.ROOT) if args.backend == "model" else None
+        adapters = capture_adapters(lr.ROOT, config)
         for src in sorted(inputs):
-            capture(args.publisher, src, config=config, slug=args.slug, published=args.published)
+            try:
+                capture(args.publisher, src, adapters=adapters, slug=args.slug, published=args.published)
+            except BinaryWithoutAdapter as exc:
+                refused = True
+                print(exc, file=sys.stderr)
     except subprocess.CalledProcessError as exc:
         ap.exit(2, f"document parser command exited with code {exc.returncode}\n")
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         ap.exit(2, f"{exc}\n")
+    if refused:
+        ap.exit(3)
 
 
 if __name__ == "__main__":
