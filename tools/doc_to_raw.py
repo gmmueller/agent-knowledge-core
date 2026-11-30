@@ -1,11 +1,15 @@
 """Capture local documents into the shared library. See docs/documents.md."""
 import argparse
+import base64
+from contextlib import redirect_stderr
 from dataclasses import dataclass
 import datetime as dt
 import hashlib
 import importlib
 import io
 import json
+import mimetypes
+import os
 import pathlib
 import re
 from shutil import which
@@ -13,6 +17,7 @@ import subprocess
 import sys
 from types import FunctionType
 
+import requests
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -35,6 +40,7 @@ class CaptureResult:
     parser: str
     items: list[dict[str, str]] | None = None
     warnings: tuple[str, ...] = ()
+    untraced: tuple[str, ...] = ()
 
 
 @dataclass
@@ -46,6 +52,7 @@ class Adapter:
     read: FunctionType
     content_check: re.Pattern[str] | None = None
     record_metadata: bool = False
+    key_env: str | None = None
 
     def matches(self, suffix, content):
         return (self.extensions is None or suffix in self.extensions) and (
@@ -253,9 +260,15 @@ def command_blocks(src, config, *, legacy=False):
     result = subprocess.run([*command, str(src)], capture_output=True, check=True, timeout=300)
     try:
         payload = json.loads(result.stdout)
-        rows = payload["blocks"]
-    except (ValueError, KeyError, TypeError) as exc:
+    except ValueError as exc:
         raise ValueError("document parser must return a JSON object containing a blocks array") from exc
+    return validate_blocks(src, payload, f"model:{model}", legacy=legacy)
+
+
+def validate_blocks(src, payload, parser, *, legacy=False):
+    if not isinstance(payload, dict) or "blocks" not in payload:
+        raise ValueError("document parser must return a JSON object containing a blocks array")
+    rows = payload["blocks"]
     if not isinstance(rows, list) or not rows:
         raise ValueError("document parser blocks must be a non-empty JSON array")
     blocks = []
@@ -269,7 +282,7 @@ def command_blocks(src, config, *, legacy=False):
             raise ValueError(f"invalid or duplicate document parser locator: {label!r}")
         seen.add(label)
         blocks.append((label, row["text"]))
-    parsed = CaptureResult(blocks, f"model:{model}")
+    parsed = CaptureResult(blocks, parser)
     if legacy:
         return parsed
     if "items" in payload:
@@ -303,11 +316,113 @@ def read_command(src, config, content, *, legacy=False):
     return result
 
 
+def object_schema(properties):
+    return {"type": "object", "properties": properties, "required": list(properties),
+            "additionalProperties": False}
+
+
+def openai_read(model, instructions, *, file_name, content, text):
+    key = os.environ.get("OPENAI_API_KEY")
+    if not key:
+        raise ValueError("OPENAI_API_KEY is not set")
+    if text is None:
+        mime = mimetypes.guess_type(file_name)[0] or "application/octet-stream"
+        encoded = base64.b64encode(content).decode("ascii")
+        file_part = {"type": "input_file", "filename": file_name, "file_data": f"data:{mime};base64,{encoded}"}
+    else:
+        file_part = {"type": "input_text", "text": text}
+    strings = {"type": "string"}
+    schema = object_schema({
+        "blocks": {"type": "array", "items": object_schema({"at": strings, "text": strings})},
+        "items": {"type": "array", "items": object_schema({"label": strings, "at": strings})},
+    })
+    base_url = os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+    try:
+        response = requests.post(
+            f"{base_url.rstrip('/')}/responses",
+            headers={"authorization": f"Bearer {key}"},
+            json={"model": model, "instructions": instructions, "store": False,
+                  "input": [{"role": "user", "content": [file_part]}],
+                  "text": {"format": {"type": "json_schema", "name": "document_capture",
+                                      "strict": True, "schema": schema}}},
+            timeout=120,
+            allow_redirects=False,
+        )
+        response.raise_for_status()
+    except (OSError, ValueError):
+        raise ValueError("openai document request failed") from None
+    try:
+        data = response.json()
+        if data.get("status") not in (None, "completed"):
+            raise ValueError
+        output = "".join(part["text"] for item in data["output"] if item["type"] == "message"
+                         for part in item["content"] if part["type"] == "output_text")
+        payload = json.loads(output)
+        if not isinstance(payload, dict) or not all(isinstance(payload.get(field), list)
+                                                    for field in ("blocks", "items")):
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError("openai returned malformed document output") from None
+    return payload
+
+
+PROVIDERS = {"openai": openai_read}
+
+
+def read_agent(src, content, following, *, name, provider, model, instructions, count_check):
+    try:
+        text = None if b"\0" in content else content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = None
+    payload = PROVIDERS[provider](model, instructions, file_name=src.name, content=content, text=text)
+    parsed = validate_blocks(src, payload, f"model:{provider}:{model}")
+    if parsed.items is None:
+        raise ValueError("document parser items must be a JSON array")
+
+    source = next((adapter for adapter in following if adapter.key_env is None
+                   and adapter.matches(src.suffix.lower(), content)), TEXT_DEFAULT)
+    try:
+        # The trace reports its own warning when the local reader cannot extract text.
+        with redirect_stderr(io.StringIO()):
+            original = source.read(src, content)
+    except Exception:
+        original = None
+    extracted = " ".join(text for _, text in original.blocks) if original else ""
+    extracted = " ".join(extracted.split())
+    if not extracted:
+        parsed.warnings += (f"{name} could not check source trace: no extractable text",)
+        return parsed
+
+    normalized = extracted.casefold()
+    parsed.untraced = tuple(label for label, text in parsed.blocks
+                            if " ".join(text.split()).casefold() not in normalized)
+    if parsed.untraced:
+        parsed.warnings += (f"{name} returned untraced blocks: {', '.join(parsed.untraced)}",)
+    if count_check is not None:
+        expected = sum(1 for _ in count_check.finditer(extracted))
+        if len(parsed.items) != expected:
+            parsed.warnings += (f"{name} returned {len(parsed.items)} items; count check expected {expected}",)
+    return parsed
+
+
+def adapter_pattern(data, field):
+    if field not in data:
+        return None
+    if not isinstance(data[field], str):
+        raise ValueError(f"{field} must be a regular expression string")
+    try:
+        return re.compile(data[field])
+    except re.error as exc:
+        raise ValueError(f"{field}: {exc}") from exc
+
+
 def load_adapter(path):
+    name = path.parent.name
     try:
         data = brainlib.load_yaml(path)
-        if not isinstance(data, dict) or data.get("kind") != "command":
-            raise ValueError("kind must be command")
+        if not isinstance(data, dict) or data.get("kind") not in ("command", "agent"):
+            raise ValueError("kind must be command or agent")
+        kind = data["kind"]
         version = data.get("version")
         if not ((isinstance(version, str) and version.strip()) or type(version) is int):
             raise ValueError("version must be a non-empty string or an integer")
@@ -315,24 +430,46 @@ def load_adapter(path):
         if not (isinstance(extensions, list) and extensions and all(
                 isinstance(ext, str) and re.fullmatch(r"\.[^./\\\s]+", ext) for ext in extensions)):
             raise ValueError("extensions must be a list of suffixes starting with a dot")
-        pattern = data.get("content_check")
-        if "content_check" in data and not isinstance(pattern, str):
-            raise ValueError("content_check must be a regular expression string")
-        check = re.compile(pattern) if pattern is not None else None
-        command = data.get("command")
-        if not valid_command(command):
-            raise ValueError("command must be a non-empty argument list")
+        extensions = tuple(ext.lower() for ext in extensions)
+        check = adapter_pattern(data, "content_check")
         model = data.get("model")
-        if "model" in data and not (isinstance(model, str) and model.strip()):
+        if (kind == "agent" or "model" in data) and not (isinstance(model, str) and model.strip()):
             raise ValueError("model must be a non-empty string")
-    except (OSError, ValueError, re.error, yaml.YAMLError) as exc:
+        key_data = dict(name=name, kind=kind, version=version, model=model)
+        key_env = None
+        if kind == "command":
+            command = data.get("command")
+            if not valid_command(command):
+                raise ValueError("command must be a non-empty argument list")
+            key_data["command"] = command
+
+            def read(src, content):
+                return read_command(src, (command, model or name), content)
+        else:
+            provider = data.get("provider")
+            if provider != "openai":
+                raise ValueError("provider must be openai")
+            count_check = adapter_pattern(data, "count_check")
+            instructions_path = path.with_name("instructions.md")
+            instructions_bytes = instructions_path.read_bytes()
+            try:
+                instructions = instructions_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise ValueError(f"{instructions_path}: instructions must be UTF-8 text") from None
+            if not instructions.strip():
+                raise ValueError(f"{instructions_path}: instructions must be non-empty")
+            key_data.update(provider=provider, instructions_sha256=hashlib.sha256(instructions_bytes).hexdigest(),
+                            count_check=data.get("count_check"))
+            key_env = "OPENAI_API_KEY"
+
+            def read(src, content, following):
+                return read_agent(src, content, following, name=name, provider=provider, model=model,
+                                  instructions=instructions, count_check=count_check)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         raise ValueError(f"{path}: {exc}") from exc
-    name = path.parent.name
-    key = json.dumps(dict(name=name, kind="command", version=version, command=command, model=model),
-                     sort_keys=True, separators=(",", ":"))
-    return Adapter(name, version, tuple(ext.lower() for ext in extensions), key,
-                   lambda src, content: read_command(src, (command, model or name), content),
-                   content_check=check, record_metadata=True)
+    key = json.dumps(key_data, sort_keys=True, separators=(",", ":"))
+    return Adapter(name, version, extensions, key, read,
+                   content_check=check, record_metadata=True, key_env=key_env)
 
 
 def capture_adapters(workspace, config):
@@ -341,6 +478,20 @@ def capture_adapters(workspace, config):
                         lambda src, content: read_command(src, config, content, legacy=True))]
     paths = sorted((workspace / "capture-adapters").glob("*/adapter.yaml"), key=lambda path: path.parent.name)
     return [*(load_adapter(path) for path in paths), *builtin_adapters(), TEXT_DEFAULT]
+
+
+def matching_adapter(src, content, adapters):
+    warned = False
+    suffix = src.suffix.lower()
+    for index, adapter in enumerate(adapters):
+        if not adapter.matches(suffix, content):
+            continue
+        if adapter.key_env is None or os.environ.get(adapter.key_env):
+            return index, adapter
+        if not warned:
+            print(f"warning: {src.name}: {adapter.name} skipped: {adapter.key_env} is not set", file=sys.stderr)
+            warned = True
+    raise ValueError(f"no capture adapter matches {src.name}")
 
 
 def write_adapter_raw(path, front, body):
@@ -368,7 +519,7 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
     extension = lr.slugify(suffix[1:]) if suffix else ""
     identity = f"doc-{slug}" if slug else f"doc-{lr.slugify(src.stem)}-{extension}-{source_hash[:12]}"
     capture_key = f"{identity}-{source_hash[:12]}" if slug else identity
-    adapter = next(adapter for adapter in adapters if adapter.matches(suffix, content))
+    index, adapter = matching_adapter(src, content, adapters)
     if slug and adapter is TEXT_DEFAULT:
         # The fallback shares the built-in text key but records its own metadata.
         capture_key += f"-{extension}"
@@ -387,7 +538,14 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
                                             published=front.get("published"))])
         print(f"already captured {target.relative_to(lr.ROOT).as_posix()}")
         return target
-    parsed = adapter.read(src, content)
+    if adapter.key_env is None:
+        parsed = adapter.read(src, content)
+        labels = {}
+    else:
+        parsed = adapter.read(src, content, adapters[index + 1:])
+        untraced = set(parsed.untraced)
+        labels = {label: " (model reading, untraced)" if label in untraced else " (model reading)"
+                  for label, _ in parsed.blocks}
     blocks, parser = parsed.blocks, parsed.parser
     front = {"source_id": identity, "publisher": publisher, "title": src.stem, "kind": "doc", "file": src.name,
              "method": "document", "parser": parser, "source_sha256": source_hash}
@@ -397,7 +555,9 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
         front.update(adapter=adapter.name, adapter_version=adapter.version)
     if parsed.items is not None:
         front["items"] = parsed.items
-    body = "\n".join(f"**[{label}]** {lr.clean_field(text.replace(chr(0), '�'))}\n"
+    if parsed.untraced:
+        front["untraced"] = list(parsed.untraced)
+    body = "\n".join(f"**[{label}]**{labels.get(label, '')} {lr.clean_field(text.replace(chr(0), '�'))}\n"
                      for label, text in blocks)
     if not any(text.strip() for _, text in blocks):
         print(f"warning: {src.name}: captured no text", file=sys.stderr)

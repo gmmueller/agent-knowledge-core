@@ -1,7 +1,9 @@
 """Offline document fixtures and citation checks."""
 import hashlib
 import importlib
+import io
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -396,6 +398,162 @@ class DocumentCapture(unittest.TestCase):
         result = self.run_capture(src)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn(f"{settings}:", result.stderr)
+
+    def write_agent(self, name="recipe", **settings):
+        folder = self.root / "capture-adapters" / name
+        brainlib.write_text(folder / "adapter.yaml", yaml.safe_dump(
+            dict(kind="agent", version=1, provider="openai", model="example", extensions=[".recipe"]) | settings))
+        instructions = folder / "instructions.md"
+        brainlib.write_text(instructions, "Copy the ingredient lines.")
+        return instructions
+
+    def fake_provider(self, blocks, items):
+        self.enterContext(patch.dict(os.environ, {"OPENAI_API_KEY": "example-key"}))
+        fake = unittest.mock.Mock(return_value={"blocks": blocks, "items": items})
+        self.enterContext(patch.dict(docs.PROVIDERS, {"openai": fake}))
+        return fake
+
+    def test_agent_capture_records_items_and_reuses_capture_until_instructions_change(self):
+        src = self.root / "pear.recipe"
+        src.write_bytes(b"ingredient: pear\n")
+        instructions = self.write_agent()
+        fake = self.fake_provider([{"at": "¶ 1", "text": "ingredient: pear"}],
+                                  [{"label": "pear", "at": "¶ 1"}])
+        path = docs.capture("standards", src)
+        front = brainlib.read_frontmatter(path)
+        self.assertEqual((front["adapter"], front["adapter_version"], front["parser"]),
+                         ("recipe", 1, "model:openai:example"))
+        self.assertEqual(front["items"], [{"label": "pear", "at": "¶1"}])
+        self.assertNotIn("untraced", front)
+        self.assertIn("**[¶1]** (model reading) ingredient: pear", path.read_text(encoding="utf-8"))
+        self.assertEqual(path, docs.capture("standards", src))
+        fake.assert_called_once_with("example", instructions.read_text(encoding="utf-8"),
+                                     file_name="pear.recipe", content=src.read_bytes(), text="ingredient: pear\n")
+        brainlib.write_text(instructions, "Copy the ingredient lines in order.")
+        self.assertNotEqual(path, docs.capture("standards", src))
+        self.assertEqual(fake.call_count, 2)
+
+    def test_agent_trace_and_count_checks_use_the_next_matching_code_adapter(self):
+        src = self.root / "pear.recipe"
+        src.write_bytes(b"recipe\n")
+        self.write_agent(count_check=r"\bingredient: \w+")
+        self.write_agent("s-model")
+        self.write_adapter("z-code", [".recipe"], "ingredient:  pear\ningredient:\n apple")
+        reading = "ingredient: pear".upper()
+        fake = self.fake_provider([{"at": "¶1", "text": reading},
+                                   {"at": "¶2", "text": "ingredient: plum"}],
+                                  [{"label": "pear", "at": "¶1"}])
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            path = docs.capture("standards", src)
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            "warning: pear.recipe: recipe returned untraced blocks: ¶2",
+            "warning: pear.recipe: recipe returned 1 items; count check expected 2",
+        ])
+        self.assertEqual(brainlib.read_frontmatter(path)["untraced"], ["¶2"])
+        self.assertIn(f"**[¶1]** (model reading) {reading}", path.read_text(encoding="utf-8"))
+        self.assertIn("**[¶2]** (model reading, untraced) ingredient: plum", path.read_text(encoding="utf-8"))
+        fake.assert_called_once()
+
+    def test_agent_warns_once_when_binary_has_no_extractable_text(self):
+        src = self.root / "pear.recipe"
+        src.write_bytes(b"recipe\0")
+        self.write_agent(count_check="ingredient:")
+        fake = self.fake_provider([{"at": "¶1", "text": "ingredient: pear"}], [])
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            path = docs.capture("standards", src)
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            "warning: pear.recipe: recipe could not check source trace: no extractable text",
+        ])
+        self.assertIn("**[¶1]** (model reading) ingredient: pear", path.read_text(encoding="utf-8"))
+        self.assertNotIn("untraced", brainlib.read_frontmatter(path))
+        self.assertIsNone(fake.call_args.kwargs["text"])
+
+    def test_agent_without_key_warns_once_and_uses_the_next_adapter(self):
+        self.write_agent(extensions=[".txt", ".recipe", ".dat"])
+        self.write_agent("z-model", extensions=[".txt", ".recipe", ".dat"])
+        self.write_adapter("z-parser", [".dat"], "Command text.")
+        for ext, expected in [(".txt", None), (".recipe", "text"), (".dat", "z-parser")]:
+            with self.subTest(ext=ext):
+                src = self.root / f"pear{ext}"
+                src.write_bytes(b"ingredient: pear")
+                with patch.dict(os.environ), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    os.environ.pop("OPENAI_API_KEY", None)
+                    path = docs.capture("standards", src)
+                    self.assertEqual(stderr.getvalue().splitlines(), [
+                        f"warning: pear{ext}: recipe skipped: OPENAI_API_KEY is not set",
+                    ])
+                self.assertEqual(brainlib.read_frontmatter(path).get("adapter"), expected)
+                self.assertNotIn("(model reading)", path.read_text(encoding="utf-8"))
+
+    def test_agent_rejects_invalid_or_duplicate_locators(self):
+        src = self.root / "pear.recipe"
+        src.write_bytes(b"ingredient: pear")
+        self.write_agent()
+        fake = self.fake_provider([], [])
+        for labels in [("slide 1",), ("¶1", "¶ 1")]:
+            with self.subTest(labels=labels):
+                fake.return_value["blocks"] = [{"at": at, "text": "pear"} for at in labels]
+                with self.assertRaisesRegex(ValueError, "invalid or duplicate document parser locator"):
+                    docs.capture("standards", src)
+        self.assertFalse(list((lr.pub_dir("standards") / "raw" / "doc").glob("*.md")))
+
+    def test_agent_configuration_errors_name_the_file_and_field(self):
+        for field, value in [("provider", "other"), ("model", " "), ("count_check", "[")]:
+            with self.subTest(field=field):
+                instructions = self.write_agent(**{field: value})
+                path = instructions.with_name("adapter.yaml")
+                with self.assertRaises(ValueError) as error:
+                    docs.load_adapter(path)
+                self.assertIn(str(path), str(error.exception))
+                self.assertIn(field, str(error.exception))
+        instructions = self.write_agent()
+        instructions.unlink()
+        with self.assertRaisesRegex(ValueError, "instructions\\.md"):
+            docs.load_adapter(instructions.with_name("adapter.yaml"))
+
+    def test_openai_provider_posts_strict_schema_and_parses_response(self):
+        payload = {"blocks": [{"at": "¶1", "text": "ingredient: pear"}], "items": []}
+        response = {"status": "completed", "output": [
+            {"type": "reasoning"},
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(payload)}]},
+        ]}
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "example-key", "OPENAI_BASE_URL": ""}), \
+                patch.object(docs.requests, "post") as post:
+            post.return_value.json.return_value = response
+            self.assertEqual(docs.openai_read("example", "Copy the source.", file_name="pear.recipe",
+                                             content=b"ingredient: pear", text="ingredient: pear"), payload)
+            self.assertEqual(post.call_args.args, ("https://api.openai.com/v1/responses",))
+            request = post.call_args.kwargs
+            self.assertEqual(request["headers"], {"authorization": "Bearer example-key"})
+            self.assertGreater(request["timeout"], 0)
+            body = request["json"]
+            self.assertEqual(body["model"], "example")
+            self.assertEqual(body["instructions"], "Copy the source.")
+            self.assertEqual(body["input"], [{"role": "user", "content": [
+                {"type": "input_text", "text": "ingredient: pear"},
+            ]}])
+            output_format = body["text"]["format"]
+            self.assertEqual(output_format["type"], "json_schema")
+            self.assertIs(output_format["strict"], True)
+            schema = output_format["schema"]
+            self.assertEqual(schema["required"], ["blocks", "items"])
+            self.assertFalse(schema["additionalProperties"])
+            for field, keys in [("blocks", ["at", "text"]), ("items", ["label", "at"])]:
+                array = schema["properties"][field]
+                self.assertEqual(array["type"], "array")
+                self.assertEqual(array["items"]["required"], keys)
+                self.assertFalse(array["items"]["additionalProperties"])
+            self.assertEqual(docs.openai_read("example", "Copy the source.", file_name="pear.pdf",
+                                             content=b"\x00", text=None), payload)
+            self.assertEqual(post.call_args.kwargs["json"]["input"], [{"role": "user", "content": [
+                {"type": "input_file", "filename": "pear.pdf", "file_data": "data:application/pdf;base64,AA=="},
+            ]}])
+            post.return_value.json.return_value = {"output": []}
+            with self.assertRaisesRegex(ValueError, "malformed document output"):
+                docs.openai_read("example", "Copy.", file_name="pear.recipe", content=b"pear", text="pear")
+            post.return_value.raise_for_status.side_effect = OSError("example-key")
+            with self.assertRaisesRegex(ValueError, "^openai document request failed$"):
+                docs.openai_read("example", "Copy.", file_name="pear.recipe", content=b"pear", text="pear")
 
 
 if __name__ == "__main__":

@@ -59,3 +59,36 @@ The tool appends the absolute input path to the argument list and runs the comma
 ```
 
 Workspace commands can return `items` and `warnings`. Each item pairs a label with the locator of a returned block. Items go in the capture frontmatter, and warnings print to stderr. Workspace adapters and the text fallback also record `adapter` and `adapter_version`. Update `version` when the command's behavior changes so the tool writes a new capture.
+
+## Add an agent adapter
+
+Create `<workspace>/capture-adapters/recipe/` with `adapter.yaml` and `instructions.md`. For example, a `.recipe` file might start with `recipe` and list each ingredient on its own line.
+
+```yaml
+kind: agent
+version: 1
+provider: openai
+model: your-model-id
+extensions: [".recipe"]
+content_check: '(?m)^recipe$'
+count_check: '\bingredient:'
+```
+
+Use a string or integer `version` and list the suffixes in `extensions`. Set `provider` to `openai` and replace `your-model-id` with the model to call. The optional `content_check` works as it does for command adapters.
+
+In `instructions.md`, describe the format, what to copy, and how to assign locators.
+
+```text
+Copy each ingredient line verbatim into its own block, in file order.
+Use ¶1 for the first ingredient, ¶2 for the second, and so on.
+Return one item per ingredient. Use the ingredient name as its label
+and the matching block locator as its at field.
+```
+
+Set `OPENAI_API_KEY` in the environment that runs the capture. On a cache miss, the adapter sends the file to the provider as text or as a binary attachment. With no key, the tool warns once per file and continues through the adapter order. Set `OPENAI_BASE_URL` to use a different API base URL.
+
+The capture path acts as the cache. Capture runs reuse the recorded file when the source bytes and adapter key match. The key includes the adapter name, kind, version, provider, model, instructions hash, and `count_check` pattern.
+
+The capture records `adapter`, `adapter_version`, and `items` in frontmatter and uses `model:<provider>:<model>` as the parser. Each block carries a `(model reading)` label. The tool compares the block text with text from the next matching code adapter, ignoring case and collapsing whitespace. If the text fails to match, the tool warns, labels the block `(model reading, untraced)`, and lists its locator under `untraced` in frontmatter.
+
+The optional `count_check` counts regular expression matches in the extracted text after whitespace collapse. It warns if the count differs from the number of returned items. If the tool cannot extract text, it warns and skips both checks. The tool keeps all blocks when either check warns.
