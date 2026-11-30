@@ -371,7 +371,8 @@ PROVIDERS = {"openai": openai_read}
 
 def read_agent(src, content, following, *, name, provider, model, instructions, count_check):
     try:
-        text = None if b"\0" in content else content.decode("utf-8-sig")
+        # A PDF can be plain ASCII, so check its signature as well as for NUL bytes.
+        text = None if b"\0" in content or b"%PDF-" in content[:1024] else content.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = None
     payload = PROVIDERS[provider](model, instructions, file_name=src.name, content=content, text=text)
@@ -394,10 +395,20 @@ def read_agent(src, content, following, *, name, provider, model, instructions, 
         return parsed
 
     normalized = extracted.casefold()
+    pages = {label: " ".join(text.split()).casefold() for label, text in original.blocks}
+
+    def source_text(label):
+        # Paragraph numbers can differ; page, slide, cell and row locators must match their own block.
+        return normalized if label.startswith("¶") else pages.get(label, "")
+
     parsed.untraced = tuple(label for label, text in parsed.blocks
-                            if " ".join(text.split()).casefold() not in normalized)
+                            if " ".join(text.split()).casefold() not in source_text(label))
     if parsed.untraced:
         parsed.warnings += (f"{name} returned untraced blocks: {', '.join(parsed.untraced)}",)
+    # shortcut: OpenAI file inputs show only the first 1,000 rows of each sheet; send sheets as text if this warning shows up.
+    if text is None and src.suffix.lower() == ".xlsx" and any(
+            int(match[1]) > 1000 for label, _ in original.blocks if (match := re.search(r"[A-Z]+(\d+)$", label))):
+        parsed.warnings += (f"{name} saw only the first 1,000 rows of each sheet; later rows were not read",)
     if count_check is not None:
         # Count on the unflattened text so (?m)^ anchors still see line starts.
         expected = sum(1 for _ in count_check.finditer(joined))
@@ -513,7 +524,9 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
     # Adapters match on the suffix and a prefix, so refuse a large binary before reading all of it.
     with src.open("rb") as handle:
         prefix = handle.read(65536)
-    if b"\0" in prefix and next(adapter for adapter in adapters if adapter.matches(suffix, prefix)) is TEXT_DEFAULT:
+    usable = (adapter for adapter in adapters if adapter.matches(suffix, prefix)
+              and (adapter.key_env is None or os.environ.get(adapter.key_env)))
+    if b"\0" in prefix and next(usable) is TEXT_DEFAULT:
         raise BinaryWithoutAdapter(f"refused {src.name}: binary file with no capture adapter")
     content = src.read_bytes()
     source_hash = hashlib.sha256(content).hexdigest()

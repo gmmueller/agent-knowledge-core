@@ -454,6 +454,70 @@ class DocumentCapture(unittest.TestCase):
         self.assertIn("**[¶2]** (model reading, untraced) ingredient: plum", path.read_text(encoding="utf-8"))
         fake.assert_called_once()
 
+    def test_agent_page_blocks_trace_only_to_their_own_page(self):
+        self.optional("pypdf")
+        fitz = self.optional("fitz")
+        src = self.root / "pear.pdf"
+        with fitz.open() as pdf:
+            pdf.new_page().insert_text((72, 72), "ingredient: pear")
+            pdf.new_page().insert_text((72, 72), "ingredient: apple")
+            pdf.save(src)
+        self.write_agent(extensions=[".pdf"])
+        self.fake_provider([{"at": "p. 1", "text": "ingredient: apple"},
+                            {"at": "p. 2", "text": "ingredient: apple"},
+                            {"at": "p. 3", "text": "ingredient: pear"}], [])
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            path = docs.capture("standards", src)
+        self.assertIn("recipe returned untraced blocks: p. 1, p. 3", stderr.getvalue())
+        self.assertEqual(brainlib.read_frontmatter(path)["untraced"], ["p. 1", "p. 3"])
+
+    def test_agent_sends_an_ascii_pdf_as_a_file(self):
+        src = self.root / "pear.pdf"
+        src.write_bytes(b"%PDF-1.4\nplain text body\n")
+        self.write_agent(extensions=[".pdf"])
+        fake = self.fake_provider([{"at": "p. 1", "text": "ingredient: pear"}], [])
+        with patch("sys.stderr", new_callable=io.StringIO):
+            docs.capture("standards", src)
+        self.assertIsNone(fake.call_args.kwargs["text"])
+
+    def test_agent_cell_blocks_trace_only_to_their_own_cell(self):
+        src = self.root / "pear.xlsx"
+        src.write_bytes(b"workbook")
+        self.write_agent(extensions=[".xlsx"])
+        self.write_adapter("z-code", [".xlsx"], "", output={"blocks": [{"at": "Sheet1!A1", "text": "pear"}]})
+        self.fake_provider([{"at": "Sheet1!A1", "text": "pear"}, {"at": "Sheet1!B9", "text": "pear"},
+                            {"at": "sheet 1 row 1", "text": "pear"}], [])
+        with patch("sys.stderr", new_callable=io.StringIO):
+            path = docs.capture("standards", src)
+        self.assertEqual(brainlib.read_frontmatter(path)["untraced"], ["Sheet1!B9", "sheet 1 row 1"])
+
+    def test_agent_warns_when_an_uploaded_sheet_has_rows_past_1000(self):
+        src = self.root / "pear.xlsx"
+        src.write_bytes(b"PK\0workbook")
+        self.write_agent(extensions=[".xlsx"])
+        self.write_adapter("z-code", [".xlsx"], "", output={"blocks": [{"at": "Sheet1!A1", "text": "pear"},
+                                                                         {"at": "Sheet1!A" + str(1001), "text": "plum"}]})
+        self.fake_provider([{"at": "Sheet1!A1", "text": "pear"}], [])
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            docs.capture("standards", src)
+        self.assertIn("saw only the first 1,000 rows of each sheet", stderr.getvalue())
+
+    def test_keyless_agent_does_not_stop_a_large_binary_refusal(self):
+        src = self.root / "pear.recipe"
+        src.write_bytes(b"\0" * (1 << 20))
+        self.write_agent()
+        read_bytes = pathlib.Path.read_bytes
+
+        def guarded(path):
+            if path == src:
+                raise AssertionError("read the whole binary")
+            return read_bytes(path)
+
+        with patch.dict(os.environ), patch.object(pathlib.Path, "read_bytes", guarded):
+            os.environ.pop("OPENAI_API_KEY", None)
+            with self.assertRaisesRegex(ValueError, "binary file with no capture adapter"):
+                docs.capture("standards", src)
+
     def test_agent_warns_once_when_binary_has_no_extractable_text(self):
         src = self.root / "pear.recipe"
         src.write_bytes(b"recipe\0")
