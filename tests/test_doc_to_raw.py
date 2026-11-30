@@ -117,6 +117,27 @@ class DocumentCapture(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("quote not at slide 1", result.stdout)
 
+    def test_pptx_chart_values_are_citable_at_the_slide(self):
+        pptx = self.optional("pptx")
+        from pptx.chart.data import ChartData
+        from pptx.enum.chart import XL_CHART_TYPE
+
+        src = self.root / "fruit.pptx"
+        presentation = pptx.Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        data = ChartData()
+        data.categories = ["Spring", "Summer", "Autumn"]
+        data.add_series("pears", (12.5, None, 0))
+        chart = slide.shapes.add_chart(
+            XL_CHART_TYPE.BAR_CLUSTERED, 0, 0, presentation.slide_width, presentation.slide_height, data,
+        ).chart
+        chart.chart_title.text_frame.text = "quarterly sales"
+        presentation.save(src)
+
+        path, _ = self.capture(src, [("slide 1", "quarterly sales"), ("slide 1", "pears"),
+                                     ("slide 1", "Spring: 12.5"), ("slide 1", "Autumn: 0.0")])
+        self.assertNotIn("Summer:", path.read_text(encoding="utf-8"))
+
     def test_xlsx_cells_and_quoted_sheet_names(self):
         openpyxl = self.optional("openpyxl")
         src = self.root / "budget.xlsx"

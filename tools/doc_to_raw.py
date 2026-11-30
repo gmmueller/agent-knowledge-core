@@ -20,6 +20,7 @@ import raw_guard
 FORMATS = {".pdf": "pypdf", ".docx": "python-docx", ".pptx": "python-pptx", ".xlsx": "openpyxl",
            ".txt": "text", ".md": "text", ".html": "beautifulsoup4", ".htm": "beautifulsoup4"}
 PACKAGES = {"python-docx": "docx", "python-pptx": "pptx", "beautifulsoup4": "bs4", "pymupdf": "fitz"}
+PPTX_PARSER = "local:python-pptx:2"
 LABELS = {".pdf": r"p\. [1-9]\d*", ".pptx": r"slide [1-9]\d*",
           ".xlsx": rf"(?:sheet [1-9]\d* row [1-9]\d*|{locators.SHEET_CELL})"}
 
@@ -78,6 +79,22 @@ def slide_text(shapes):
         elif shape.has_table:
             for row in shape.table.rows:
                 yield " | ".join(cell.text for cell in row.cells)
+        elif shape.has_chart:
+            chart = shape.chart
+            if chart.has_title and chart.chart_title.has_text_frame:
+                yield chart.chart_title.text_frame.text
+            for index in range(len(chart.plots)):
+                try:
+                    plot = chart.plots[index]
+                except ValueError:
+                    # python-pptx rejects some plot types, such as 3D bar charts.
+                    continue
+                for series in plot.series:
+                    if series.name:
+                        yield series.name
+                    for category, value in zip(plot.categories, series.values):
+                        if value is not None:
+                            yield f"{category.label}: {value}"
         elif hasattr(shape, "shapes"):
             yield from slide_text(shape.shapes)
 
@@ -102,6 +119,7 @@ def local_blocks(src, content):
     if suffix == ".pptx":
         slides = dependency(package).Presentation(stream).slides
         blocks = [(f"slide {i}", "\n".join(slide_text(slide.shapes))) for i, slide in enumerate(slides, 1)]
+        return blocks, PPTX_PARSER
     elif suffix == ".xlsx":
         workbook = dependency(package).load_workbook(stream, read_only=True)
         try:
@@ -161,6 +179,8 @@ def capture(publisher, src, *, config=None, slug=None, published=None):
     identity = f"doc-{slug}" if slug else f"doc-{lr.slugify(src.stem)}-{suffix[1:]}-{source_hash[:12]}"
     capture_key = f"{identity}-{source_hash[:12]}" if slug else identity
     parser_key = json.dumps(config) if config is not None else f"local:{FORMATS[suffix]}"
+    if config is None and suffix == ".pptx":
+        parser_key = PPTX_PARSER
     if config is None and suffix == ".pdf" and which("tesseract"):
         parser_key += "+tesseract"
     parser_hash = hashlib.sha256(parser_key.encode("utf-8")).hexdigest()[:12]
