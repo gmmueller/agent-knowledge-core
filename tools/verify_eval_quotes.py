@@ -11,7 +11,17 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import brainlib
 import check_wiki as cw  # noqa: E402
+import document_locators
 from reference_sources import enabled as reference_mode
+
+def quote_source_text(path):
+    text = path.read_text(encoding="utf-8")
+    if "(model reading" in text:
+        # Model text, and item labels the model wrote into frontmatter, are not source evidence.
+        front, text = brainlib.split_frontmatter(text)
+        text = document_locators.without_model_readings(text, front)
+    return cw.norm(text).lower()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -54,7 +64,7 @@ def main():
 
     # Second pass: answers often quote a speaker but cite a wiki page instead of a raw block, which the check above
     # skips. Every quoted phrase of 5+ words must still appear verbatim (case-insensitive) in some raw file.
-    corpus = "\n".join(cw.norm(p.read_text(encoding="utf-8")).lower()
+    corpus = "\n".join(quote_source_text(p)
                        for root in (brainlib.library_dir(brainlib.workspace(brain)), brain / "raw") if root.exists()
                        for p in root.glob("*/raw/**/*.md" if root.name == "library" else "**/*.md"))
     loose = [(ln, match[1]) for ln, line in masked_lines

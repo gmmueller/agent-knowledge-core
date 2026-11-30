@@ -145,6 +145,7 @@ def raw_index(brain: pathlib.Path, rel: str) -> dict | None:
     if isinstance(speakers, str):
         speakers = [speakers]
     body = re.sub(r"^---.*?\n---\n", "", text, count=1, flags=re.S)
+    body = document_locators.without_model_readings(body, fm)
     blocks, page_text, cur = [], [], None
     in_page_text = False
     for line in body.splitlines():
