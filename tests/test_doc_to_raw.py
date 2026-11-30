@@ -138,6 +138,67 @@ class DocumentCapture(unittest.TestCase):
                                      ("slide 1", "Spring: 12.5"), ("slide 1", "Autumn: 0.0")])
         self.assertNotIn("Summer:", path.read_text(encoding="utf-8"))
 
+    def test_pptx_chart_dates_and_category_levels_keep_their_meaning(self):
+        pptx = self.optional("pptx")
+        import datetime
+        from pptx.chart.data import ChartData
+        from pptx.enum.chart import XL_CHART_TYPE
+
+        src = self.root / "trend.pptx"
+        presentation = pptx.Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        charts = []
+        for name, values in (("visits", (10, 20)), ("trips", (10, 20)), ("depth", (30, 40))):
+            dated = ChartData()
+            dated.categories = [datetime.date(2025, 1, 1), datetime.date(2025, 2, 1)]
+            dated.add_series(name, values)
+            charts.append(slide.shapes.add_chart(XL_CHART_TYPE.LINE, 0, 0, 100, 100, dated).chart)
+        for chart, format_code in ((charts[0], "mmm"), (charts[2], r"0\m")):  # an escaped m is a unit
+            for code in chart._chartSpace.xpath(".//c:cat//c:formatCode"):
+                code.text = format_code
+        # The same serials in the 1904 date system name dates four years later.
+        charts[1]._chartSpace.xpath("c:date1904")[0].attrib.pop("val", None)
+        levels = ChartData()
+        for year in ("2025", "2026"):
+            levels.add_category(year).add_sub_category("Q1")
+        levels.add_category("2027").add_sub_category("Q1")
+        levels.add_series("orders", (10, 30, 50))
+        chart = slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, 100, 100, levels).chart
+        # A blank category cell leaves no cached point, so later values must keep their own labels.
+        for point in chart._chartSpace.xpath(".//c:cat//c:lvl[1]/c:pt[@idx='1']"):
+            point.getparent().remove(point)
+        presentation.save(src)
+
+        path, _ = self.capture(src, [("slide 1", "2025-01-01: 10.0"), ("slide 1", "2025-02-01: 20.0"),
+                                     ("slide 1", "2029-01-02: 10.0"), ("slide 1", "2025 / Q1: 10.0"),
+                                     ("slide 1", "2027 / Q1: 50.0"),
+                                     ("slide 1", "45658.0: 30.0")])
+        self.assertNotIn("2027 / Q1: 30.0", path.read_text(encoding="utf-8"))
+
+    def test_pptx_unreadable_chart_series_skip_only_that_chart(self):
+        pptx = self.optional("pptx")
+        from pptx.chart.data import ChartData
+        from pptx.enum.chart import XL_CHART_TYPE
+
+        src = self.root / "volumes.pptx"
+        presentation = pptx.Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[5])
+        slide.shapes.title.text = "Volume by season"
+        data = ChartData()
+        data.categories = ["Spring", "Summer"]
+        data.add_series("apples", (3, 4))
+        chart = slide.shapes.add_chart(XL_CHART_TYPE.AREA, 0, 0, 100, 100, data).chart
+        # python-pptx reads 3D area plots but not their series; it can't write one, so retag the plot.
+        chart.plots[0]._element.tag = chart.plots[0]._element.tag.replace("areaChart", "area3DChart")
+        blank = ChartData()
+        blank.categories = ["Spring", "Summer"]
+        blank.add_series("pears", ("", 7))  # python-pptx can't read the empty cached value back
+        slide.shapes.add_chart(XL_CHART_TYPE.LINE, 0, 0, 100, 100, blank)
+        presentation.save(src)
+
+        path, _ = self.capture(src, [("slide 1", "Volume by season")])
+        self.assertNotIn("Spring:", path.read_text(encoding="utf-8"))
+
     def test_xlsx_cells_and_quoted_sheet_names(self):
         openpyxl = self.optional("openpyxl")
         src = self.root / "budget.xlsx"
