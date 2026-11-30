@@ -454,6 +454,21 @@ class DocumentCapture(unittest.TestCase):
         self.assertIn("**[¶2]** (model reading, untraced) ingredient: plum", path.read_text(encoding="utf-8"))
         fake.assert_called_once()
 
+    def test_agent_recaptures_when_the_trace_adapter_changes(self):
+        src = self.root / "pear.recipe"
+        src.write_bytes(b"recipe\n")
+        self.write_agent()
+        self.write_adapter("z-code", [".recipe"], "ingredient: apple")
+        fake = self.fake_provider([{"at": "¶1", "text": "ingredient: pear"}], [])
+        with patch("sys.stderr", new_callable=io.StringIO):
+            first = docs.capture("standards", src)
+            self.write_adapter("z-code", [".recipe"], "ingredient: pear", version=2)
+            second = docs.capture("standards", src)
+        self.assertNotEqual(first, second)
+        self.assertEqual(brainlib.read_frontmatter(first)["untraced"], ["¶1"])
+        self.assertNotIn("untraced", brainlib.read_frontmatter(second))
+        self.assertEqual(fake.call_count, 2)
+
     def test_agent_page_blocks_trace_only_to_their_own_page(self):
         self.optional("pypdf")
         fitz = self.optional("fitz")

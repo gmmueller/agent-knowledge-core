@@ -87,7 +87,7 @@ and the matching block locator as its at field.
 
 Set `OPENAI_API_KEY` in the environment that runs the capture. On a cache miss, the adapter sends the file to the provider as text or as a binary attachment. With no key, the tool warns once per file and continues through the adapter order. Set `OPENAI_BASE_URL` to use a different API base URL.
 
-The capture path acts as the cache. Capture runs reuse the recorded file when the source bytes and adapter key match. The key includes the adapter name, kind, version, provider, model, instructions hash, and `count_check` pattern.
+The capture path acts as the cache. Capture runs reuse the recorded file when the source bytes and adapter key match. The key includes the adapter name, kind, version, provider, model, instructions hash, and `count_check` pattern, plus the key of the code adapter used for the checks below.
 
 The capture records `adapter`, `adapter_version`, and `items` in frontmatter and uses `model:<provider>:<model>` as the parser. Each block carries a `(model reading)` label. The tool compares the block text with text from the next matching code adapter, ignoring case and collapsing whitespace. If the text fails to match, the tool warns, labels the block `(model reading, untraced)`, and lists its locator under `untraced` in frontmatter. A page, slide, cell or row locator must match the extracted text at that same locator. A `¶` locator can match anywhere in the file.
 

@@ -53,6 +53,7 @@ class Adapter:
     content_check: re.Pattern[str] | None = None
     record_metadata: bool = False
     key_env: str | None = None
+    traced: bool = False
 
     def matches(self, suffix, content):
         return (self.extensions is None or suffix in self.extensions) and (
@@ -369,6 +370,11 @@ def openai_read(model, instructions, *, file_name, content, text):
 PROVIDERS = {"openai": openai_read}
 
 
+def trace_source(src, content, following):
+    return next((adapter for adapter in following if adapter.key_env is None
+                 and adapter.matches(src.suffix.lower(), content)), TEXT_DEFAULT)
+
+
 def read_agent(src, content, following, *, name, provider, model, instructions, count_check):
     try:
         # A PDF can be plain ASCII, so check its signature as well as for NUL bytes.
@@ -380,8 +386,7 @@ def read_agent(src, content, following, *, name, provider, model, instructions, 
     if parsed.items is None:
         raise ValueError("document parser items must be a JSON array")
 
-    source = next((adapter for adapter in following if adapter.key_env is None
-                   and adapter.matches(src.suffix.lower(), content)), TEXT_DEFAULT)
+    source = trace_source(src, content, following)
     try:
         # The trace reports its own warning when the local reader cannot extract text.
         with redirect_stderr(io.StringIO()):
@@ -481,7 +486,7 @@ def load_adapter(path):
         raise ValueError(f"{path}: {exc}") from exc
     key = json.dumps(key_data, sort_keys=True, separators=(",", ":"))
     return Adapter(name, version, extensions, key, read,
-                   content_check=check, record_metadata=True, key_env=key_env)
+                   content_check=check, record_metadata=True, key_env=key_env, traced=key_env is not None)
 
 
 def capture_adapters(workspace, config):
@@ -537,7 +542,11 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
     if slug and adapter is TEXT_DEFAULT:
         # The fallback shares the built-in text key but records its own metadata.
         capture_key += f"-{extension}"
-    parser_hash = hashlib.sha256(adapter.parser_key.encode("utf-8")).hexdigest()[:12]
+    parser_key = adapter.parser_key
+    if adapter.traced:
+        # The trace and count checks depend on the code adapter, so a change there needs a new capture.
+        parser_key += trace_source(src, content, adapters[index + 1:]).parser_key
+    parser_hash = hashlib.sha256(parser_key.encode("utf-8")).hexdigest()[:12]
     raw = lr.pub_dir(publisher) / "raw"
     target = raw / "doc" / f"{capture_key}-{parser_hash}.md"
     if target.exists():
