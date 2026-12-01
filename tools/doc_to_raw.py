@@ -2,7 +2,7 @@
 import argparse
 import base64
 from contextlib import redirect_stderr
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import datetime as dt
 import hashlib
 import importlib
@@ -62,6 +62,7 @@ class CaptureResult:
     model_readings: tuple[str, ...] = ()
     incomplete: bool = False
     supplemental_blocks: tuple[tuple[str, str], ...] = ()
+    usage: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -404,7 +405,20 @@ def openai_base_url():
     return (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
 
 
-def openai_read(model, instructions, *, file_name, content, text, schema=None):
+def add_model_usage(usage, key, reported):
+    if not isinstance(reported, dict):
+        return
+    totals = usage.setdefault(key, dict(calls=0, input_tokens=0, cached_input_tokens=0, output_tokens=0))
+    totals["calls"] += 1
+    details = reported.get("input_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    for name, count in (("input_tokens", reported.get("input_tokens")), ("cached_input_tokens", cached),
+                        ("output_tokens", reported.get("output_tokens"))):
+        if type(count) is int and count >= 0:
+            totals[name] += count
+
+
+def openai_read(model, instructions, *, file_name, content, text, schema=None, usage=None):
     key = os.environ.get("OPENAI_API_KEY")
     if not key:
         raise ValueError("OPENAI_API_KEY is not set")
@@ -437,6 +451,8 @@ def openai_read(model, instructions, *, file_name, content, text, schema=None):
         raise ValueError("openai document request failed") from None
     try:
         data = response.json()
+        if usage is not None and response.status_code == 200:
+            add_model_usage(usage, f"openai:{model}", data.get("usage"))
         if data.get("status") not in (None, "completed"):
             raise ValueError
         output = "".join(part["text"] for item in data["output"] if item["type"] == "message"
@@ -495,13 +511,13 @@ def pdf_page_text(text):
     return text.strip()
 
 
-def read_pdf_slice(provider, model, content, count):
+def read_pdf_slice(provider, model, content, count, *, usage):
     schema = object_schema({"pages": {
         "type": "array", "minItems": count, "maxItems": count,
         "items": object_schema({"page": {"type": "integer"}, "text": {"type": ["string", "null"]}}),
     }})
     payload = PROVIDERS[provider](model, PDF_MODEL_INSTRUCTIONS, file_name="pages.pdf",
-                                  content=content, text=None, schema=schema)
+                                  content=content, text=None, schema=schema, usage=usage)
     pages = payload.get("pages") if isinstance(payload, dict) and payload.keys() == {"pages"} else None
     if not isinstance(pages, list) or len(pages) != count:
         raise ValueError("PDF reading must return one entry per page")
@@ -559,7 +575,7 @@ def pdf_model_blocks(src, content, workspace, quick, model, cache_key, check_mod
                 raise ValueError("PDF slice exceeds the size limit")
             for _ in range(2 if len(batch) == 1 else 1):
                 try:
-                    texts = read_pdf_slice("openai", model, data, len(batch))
+                    texts = read_pdf_slice("openai", model, data, len(batch), usage=quick.usage)
                     break
                 except (OSError, ValueError):
                     continue
@@ -664,7 +680,7 @@ def office_model_blocks(src, content, workspace, quick, indices, model, cache_ke
 
     # DOCX has no reliable page mapping before layout. PPTX exports one page per slide.
     labels = [f"p. {i}" for i in range(1, count + 1)] if indices is None else [label for label, _ in quick.blocks]
-    converted = CaptureResult([(label, "") for label in labels], quick.parser)
+    converted = CaptureResult([(label, "") for label in labels], quick.parser, usage=quick.usage)
     if indices is None:
         indices = range(count)
     result = pdf_model_blocks(src, pdf, workspace, converted, model, cache_key, check_model,
@@ -724,8 +740,10 @@ def read_agent(src, content, following, *, name, provider, model, instructions, 
         text = None if b"\0" in content or b"%PDF-" in content[:1024] else content.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = None
-    payload = PROVIDERS[provider](model, instructions, file_name=src.name, content=content, text=text)
+    usage = {}
+    payload = PROVIDERS[provider](model, instructions, file_name=src.name, content=content, text=text, usage=usage)
     parsed = validate_blocks(src, payload, f"model:{provider}:{model}")
+    parsed.usage = usage
     if parsed.items is None:
         raise ValueError("document parser items must be a JSON array")
 
@@ -941,6 +959,8 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
     model_labels = [*labels, *(label for label, _ in supplemental)]
     if "+model:openai:" in parser and model_labels:
         front["model_readings"] = model_labels
+    if parsed.usage:
+        front["model_usage"] = parsed.usage
     entries = [(label, labels.get(label, ""), text) for label, text in blocks]
     entries.extend((label, " (model reading)", text) for label, text in supplemental)
     body = "\n".join(f"**[{label}]**{marker} {lr.clean_field(text.replace(chr(0), '�'))}\n"
@@ -962,7 +982,15 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
     rel = target.relative_to(lr.ROOT)
     with (lr.pub_dir(publisher) / "crawl-log.md").open("a", encoding="utf-8") as log:
         log.write(f"- {dt.datetime.now().isoformat(timespec='seconds')} fetched: {rel.as_posix()} ({parser})\n")
-    print(f"wrote {rel.as_posix()} ({len(entries)} blocks, {parser})")
+    usage = parsed.usage.values()
+    calls = sum(totals["calls"] for totals in usage)
+    summary = f"{len(entries)} blocks, {parser}"
+    if calls:
+        input_tokens = sum(totals["input_tokens"] for totals in usage)
+        output_tokens = sum(totals["output_tokens"] for totals in usage)
+        call_label = "call" if calls == 1 else "calls"
+        summary += f", {calls} model {call_label}, {input_tokens} input tokens, {output_tokens} output tokens"
+    print(f"wrote {rel.as_posix()} ({summary})")
     return target
 
 
