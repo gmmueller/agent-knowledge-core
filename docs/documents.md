@@ -71,7 +71,7 @@ The tool appends the absolute input path to the argument list and runs the comma
 }
 ```
 
-Workspace commands can return `items` and `warnings`. Each item pairs a label with the locator of a returned block. Items go in the capture frontmatter, and warnings print to stderr. Workspace adapters and the text fallback also record `adapter` and `adapter_version`. Update `version` when the command's behavior changes so the tool writes a new capture.
+Workspace commands can return `items` and `warnings`. Each item pairs a label with the locator of a returned block. Items and their count, `item_count`, go in the capture frontmatter, and warnings print to stderr. Workspace adapters and the text fallback also record `adapter` and `adapter_version`. Update `version` when the command's behavior changes so the tool writes a new capture.
 
 ## Add an agent adapter
 
@@ -102,7 +102,9 @@ Set `OPENAI_API_KEY` in the environment that runs the capture. On a cache miss, 
 
 The capture path acts as the cache. Capture runs reuse the recorded file when the source bytes and adapter key match. The key includes the adapter name, kind, version, provider, API base URL, model, instructions hash, and `count_check` pattern, plus the key of the code adapter used for the checks below.
 
-The capture records `adapter`, `adapter_version`, and `items` in frontmatter and uses `model:<provider>:<model>` as the parser. Each block carries a `(model reading)` label. The tool compares the block text with text from the next matching code adapter, ignoring case and collapsing whitespace. If the text fails to match, the tool warns, labels the block `(model reading, untraced)`, and lists its locator under `untraced` in frontmatter. A page, slide, cell or row locator must match the extracted text at that same locator. A `¶` locator can match anywhere in the file.
+The capture records `adapter`, `adapter_version`, `items`, and `item_count` in frontmatter and uses `model:<provider>:<model>` as the parser. Each block carries a `(model reading)` label. The tool compares the block text with text from the next matching code adapter, ignoring case and collapsing whitespace. If the text fails to match, the tool warns, labels the block `(model reading, untraced)`, and lists its locator under `untraced` in frontmatter. A page, slide, cell or row locator must match the extracted text at that same locator. A `¶` locator can match anywhere in the file.
+
+Each block also has a `reading` field, which is a string or null. Use it when the instructions ask the model to explain a block in plain words, such as a condition written in code. The capture writes a nonblank reading right after its block, under the same locator, labeled `(model reading, untraced)`. The block text stays as returned and goes through the trace check. The reading is not traced.
 
 When a provider reports usage, the capture records it in `model_usage` in frontmatter. Each `<provider>:<model>` entry totals `calls`, `input_tokens`, `cached_input_tokens`, and `output_tokens`. Cached input tokens are part of the input token total. The totals cover only calls made to write that capture, including retries that report usage. A reused capture keeps the usage of the run that wrote it.
 

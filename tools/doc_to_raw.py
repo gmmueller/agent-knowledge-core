@@ -59,6 +59,7 @@ class CaptureResult:
     items: list[dict[str, str]] | None = None
     warnings: tuple[str, ...] = ()
     untraced: tuple[str, ...] = ()
+    readings: dict[str, str] = field(default_factory=dict)
     model_readings: tuple[str, ...] = ()
     incomplete: bool = False
     supplemental_blocks: tuple[tuple[str, str], ...] = ()
@@ -432,7 +433,8 @@ def openai_read(model, instructions, *, file_name, content, text, schema=None, u
     if agent_output:
         strings = {"type": "string"}
         schema = object_schema({
-            "blocks": {"type": "array", "items": object_schema({"at": strings, "text": strings})},
+            "blocks": {"type": "array", "items": object_schema({
+                "at": strings, "text": strings, "reading": {"type": ["string", "null"]}})},
             "items": {"type": "array", "items": object_schema({"label": strings, "at": strings})},
         })
     try:
@@ -746,6 +748,12 @@ def read_agent(src, content, following, *, name, provider, model, instructions, 
     parsed.usage = usage
     if parsed.items is None:
         raise ValueError("document parser items must be a JSON array")
+    for row in payload["blocks"]:
+        reading = row.get("reading")
+        if reading is not None and not isinstance(reading, str):
+            raise ValueError("each agent block reading must be a string or null")
+        if reading and reading.strip():
+            parsed.readings[locators.normalize(row["at"])] = reading.strip()
 
     source = trace_source(src, content, following)
     try:
@@ -953,6 +961,7 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
         front.update(adapter=adapter.name, adapter_version=adapter.version)
     if parsed.items is not None:
         front["items"] = parsed.items
+        front["item_count"] = len(parsed.items)
     if parsed.untraced:
         front["untraced"] = list(parsed.untraced)
     supplemental = parsed.supplemental_blocks
@@ -961,7 +970,12 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
         front["model_readings"] = model_labels
     if parsed.usage:
         front["model_usage"] = parsed.usage
-    entries = [(label, labels.get(label, ""), text) for label, text in blocks]
+    entries = []
+    for label, text in blocks:
+        entries.append((label, labels.get(label, ""), text))
+        # A reading follows its block under the same locator, so the block text stays verbatim.
+        if label in parsed.readings:
+            entries.append((label, " (model reading, untraced)", parsed.readings[label]))
     entries.extend((label, " (model reading)", text) for label, text in supplemental)
     body = "\n".join(f"**[{label}]**{marker} {lr.clean_field(text.replace(chr(0), '�'))}\n"
                      for label, marker, text in entries)
