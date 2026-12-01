@@ -15,6 +15,8 @@ import unicodedata
 import argparse
 import sys
 
+import yaml
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import brainlib
 import raw_guard
@@ -214,6 +216,8 @@ def render_front(front: dict) -> str:
             out.append(f"{k}: null")
         elif isinstance(v, list):
             out.append(f"{k}: [{', '.join(yaml_str(x) for x in v)}]")
+        elif isinstance(v, dict):
+            out.append(yaml.safe_dump({k: v}, allow_unicode=True, sort_keys=False).rstrip("\n"))
         elif isinstance(v, (int, float)):
             out.append(f"{k}: {v}")
         else:

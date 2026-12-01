@@ -117,7 +117,7 @@ class DocumentCapture(unittest.TestCase):
         self.enterContext(patch.object(docs, "which", return_value=None))
         return fake, get
 
-    def fake_page_readings(self, model, instructions, *, file_name, content, text, schema):
+    def fake_page_readings(self, model, instructions, *, file_name, content, text, schema, usage):
         self.assertIsNone(text)
         self.assertEqual(file_name, "pages.pdf")
         self.assertLessEqual(len(content), docs.PDF_MAX_SLICE_BYTES)
@@ -263,6 +263,28 @@ class DocumentCapture(unittest.TestCase):
         self.assertIn("**[p. 1]** (model reading)", complete.read_text(encoding="utf-8"))
         self.assertEqual(docs.capture("standards", src), complete)
         self.assertEqual(fake.call_count, 3)
+
+    def test_pdf_model_usage_includes_retried_slice(self):
+        src = self.make_pdf("guide.pdf", [("Short text.", 0)])
+        fake, _ = self.fake_pdf_provider(side_effect=docs.openai_read)
+        with patch.object(docs.requests, "post") as post:
+            response = post.return_value
+            response.status_code = 200
+            response.json.side_effect = [
+                {"output": [], "usage": {"input_tokens": 20, "output_tokens": 4}},
+                {"output": [{"type": "message", "content": [
+                    {"type": "output_text", "text": '{"pages": [{"page": 1, "text": "Model text."}]}'},
+                ]}], "usage": {"input_tokens": 22, "input_tokens_details": {"cached_tokens": 8},
+                               "output_tokens": 6}},
+            ]
+            path = docs.capture("standards", src)
+        self.assertEqual(fake.call_count, 2)
+        self.assertEqual(brainlib.read_frontmatter(path)["model_usage"], {
+            f"openai:{docs.PDF_MODEL_DEFAULT}": {
+                "calls": 2, "input_tokens": 42, "cached_input_tokens": 8, "output_tokens": 10,
+            },
+        })
+        self.assertIn("**[p. 1]** (model reading) Model text.", path.read_text(encoding="utf-8"))
 
     def test_pdf_model_caches_unchanged_and_blank_pages_across_pdf_editions(self):
         src = self.make_pdf("guide.pdf", [("Same.", 0), ("Before.", 0), ("", 0)])
@@ -884,16 +906,34 @@ class DocumentCapture(unittest.TestCase):
         instructions = self.write_agent()
         fake = self.fake_provider([{"at": "¶ 1", "text": "ingredient: pear"}],
                                   [{"label": "pear", "at": "¶ 1"}])
-        path = docs.capture("standards", src)
+        reported = {"openai:example": {
+            "calls": 1, "input_tokens": 20, "cached_input_tokens": 8, "output_tokens": 6,
+        }}
+
+        def read(model, instructions, *, file_name, content, text, usage):
+            usage.update(reported)
+            return fake.return_value
+
+        fake.side_effect = read
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            path = docs.capture("standards", src)
+        self.assertIn(", 1 model call, 20 input tokens, 6 output tokens)", stdout.getvalue())
         front = brainlib.read_frontmatter(path)
         self.assertEqual((front["adapter"], front["adapter_version"], front["parser"]),
                          ("recipe", 1, "model:openai:example"))
         self.assertEqual(front["items"], [{"label": "pear", "at": "¶1"}])
+        self.assertEqual(front["model_usage"], reported)
         self.assertNotIn("untraced", front)
-        self.assertIn("**[¶1]** (model reading) ingredient: pear", path.read_text(encoding="utf-8"))
-        self.assertEqual(path, docs.capture("standards", src))
+        capture = path.read_text(encoding="utf-8")
+        self.assertIn("**[¶1]** (model reading) ingredient: pear", capture)
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(path, docs.capture("standards", src))
+        self.assertTrue(stdout.getvalue().startswith("already captured "))
+        self.assertNotIn("model call", stdout.getvalue())
+        self.assertEqual(path.read_text(encoding="utf-8"), capture)
         fake.assert_called_once_with("example", instructions.read_text(encoding="utf-8"),
-                                     file_name="pear.recipe", content=src.read_bytes(), text="ingredient: pear\n")
+                                     file_name="pear.recipe", content=src.read_bytes(), text="ingredient: pear\n",
+                                     usage=reported)
         brainlib.write_text(instructions, "Copy the ingredient lines in order.")
         self.assertNotEqual(path, docs.capture("standards", src))
         self.assertEqual(fake.call_count, 2)
@@ -1130,6 +1170,24 @@ class DocumentCapture(unittest.TestCase):
             post.return_value.raise_for_status.side_effect = OSError("example-key")
             with self.assertRaisesRegex(ValueError, "^openai document request failed$"):
                 docs.openai_read("example", "Copy.", file_name="pear.recipe", content=b"pear", text="pear")
+
+    def test_openai_provider_records_usage_before_rejecting_output(self):
+        usage = {}
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "example-key"}),
+            patch.object(docs.requests, "post") as post,
+        ):
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {
+                "output": [], "usage": {"input_tokens": 18, "input_tokens_details": {"cached_tokens": False},
+                                        "output_tokens": "unknown"},
+            }
+            with self.assertRaisesRegex(ValueError, "malformed document output"):
+                docs.openai_read("example", "Copy.", file_name="pear.recipe", content=b"pear", text="pear",
+                                 usage=usage)
+        self.assertEqual(usage, {"openai:example": {
+            "calls": 1, "input_tokens": 18, "cached_input_tokens": 0, "output_tokens": 0,
+        }})
 
 
 if __name__ == "__main__":

@@ -104,6 +104,8 @@ The capture path acts as the cache. Capture runs reuse the recorded file when th
 
 The capture records `adapter`, `adapter_version`, and `items` in frontmatter and uses `model:<provider>:<model>` as the parser. Each block carries a `(model reading)` label. The tool compares the block text with text from the next matching code adapter, ignoring case and collapsing whitespace. If the text fails to match, the tool warns, labels the block `(model reading, untraced)`, and lists its locator under `untraced` in frontmatter. A page, slide, cell or row locator must match the extracted text at that same locator. A `¶` locator can match anywhere in the file.
 
+When a provider reports usage, the capture records it in `model_usage` in frontmatter. Each `<provider>:<model>` entry totals `calls`, `input_tokens`, `cached_input_tokens`, and `output_tokens`. Cached input tokens are part of the input token total. The totals cover only calls made to write that capture, including retries that report usage. A reused capture keeps the usage of the run that wrote it.
+
 When an XLSX file goes to the provider as an attachment, the model sees only the first 1,000 rows of each sheet. If any sheet has more rows, the tool warns.
 
 The optional `count_check` counts regular expression matches in the extracted text, with its line breaks kept. Use `(?m)^` to match at the start of each line. It warns if the count differs from the number of returned items. If the tool cannot extract text, it warns and skips both checks. The tool keeps all blocks when either check warns. Quote checks skip text labeled `(model reading)` or `(model reading, untraced)`.
