@@ -922,6 +922,7 @@ class DocumentCapture(unittest.TestCase):
         self.assertEqual((front["adapter"], front["adapter_version"], front["parser"]),
                          ("recipe", 1, "model:openai:example"))
         self.assertEqual(front["items"], [{"label": "pear", "at": "¶1"}])
+        self.assertEqual(front["item_count"], 1)
         self.assertEqual(front["model_usage"], reported)
         self.assertNotIn("untraced", front)
         capture = path.read_text(encoding="utf-8")
@@ -963,6 +964,36 @@ class DocumentCapture(unittest.TestCase):
             check_wiki.check_cite(self.brain, rel, at, quote, "fixture", errors)
             self.assertEqual(len(errors), 1)
         fake.assert_called_once()
+
+    def test_agent_readings_follow_their_blocks_untraced(self):
+        src = self.root / "pear.recipe"
+        src.write_bytes(b"ingredient: pear\n\nstep: slice\n")
+        self.write_agent()
+        reading = "Cut the pear into thin pieces."
+        self.fake_provider([{"at": "¶1", "text": "ingredient: pear", "reading": None},
+                            {"at": "¶ 2", "text": "step: slice", "reading": f"  {reading}\n"},
+                            {"at": "¶3", "text": "ingredient: pear", "reading": " "}], [])
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            path = docs.capture("standards", src)
+        self.assertEqual(stderr.getvalue(), "")
+        front = brainlib.read_frontmatter(path)
+        self.assertEqual(front["item_count"], 0)
+        self.assertNotIn("untraced", front)
+        body = path.read_text(encoding="utf-8")
+        self.assertIn(f"**[¶2]** (model reading) step: slice\n\n**[¶2]** (model reading, untraced) {reading}\n\n"
+                      "**[¶3]** (model reading) ingredient: pear", body)
+        self.assertEqual(body.count("(model reading, untraced)"), 1)
+        errors = []
+        check_wiki.check_cite(self.brain, path.relative_to(self.root).as_posix(), "¶2", reading, "fixture", errors)
+        self.assertEqual(len(errors), 1)
+
+    def test_agent_rejects_a_reading_that_is_not_text(self):
+        src = self.root / "pear.recipe"
+        src.write_bytes(b"recipe\n")
+        self.write_agent()
+        self.fake_provider([{"at": "¶1", "text": "recipe", "reading": 3}], [])
+        with self.assertRaisesRegex(ValueError, "reading must be a string or null"):
+            docs.capture("standards", src)
 
     def test_agent_item_labels_do_not_count_as_quote_sources(self):
         src = self.root / "pear.recipe"
@@ -1154,7 +1185,9 @@ class DocumentCapture(unittest.TestCase):
             schema = output_format["schema"]
             self.assertEqual(schema["required"], ["blocks", "items"])
             self.assertFalse(schema["additionalProperties"])
-            for field, keys in [("blocks", ["at", "text"]), ("items", ["label", "at"])]:
+            self.assertEqual(schema["properties"]["blocks"]["items"]["properties"]["reading"],
+                             {"type": ["string", "null"]})
+            for field, keys in [("blocks", ["at", "text", "reading"]), ("items", ["label", "at"])]:
                 array = schema["properties"][field]
                 self.assertEqual(array["type"], "array")
                 self.assertEqual(array["items"]["required"], keys)
