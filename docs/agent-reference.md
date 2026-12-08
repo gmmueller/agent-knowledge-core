@@ -66,6 +66,7 @@ python -X utf8 -I tools/wiki_edits.py --brain ../my-brains/my-course begin
 python -X utf8 -I tools/merge_staging.py --brain ../my-brains/my-course survey
 # Resolve duplicate slugs in ingest/slug-map.yaml.
 python -X utf8 -I tools/merge_staging.py --brain ../my-brains/my-course bundles
+#    or review first: `preview` (add --diff for line-level changes), then `apply --plan <id>` with the id it prints
 # Write and register the concept and rule pages (briefs/pages-brief.md).
 python -X utf8 -I tools/check_wiki.py --brain ../my-brains/my-course
 python -X utf8 -I tools/lint_wiki.py --brain ../my-brains/my-course
@@ -122,6 +123,7 @@ python -X utf8 -I tools/build_wiki_index.py --brain ../my-brains/my-topic
 python -X utf8 -I tools/wiki_edits.py --brain ../my-brains/my-topic begin
 python -X utf8 -I tools/merge_topic.py --brain ../my-brains/my-topic survey
 python -X utf8 -I tools/merge_topic.py --brain ../my-brains/my-topic bundles
+#    or review first: `preview` (add --diff for line-level changes), then `apply --plan <id>` with the id it prints
 #    fill in briefs/topic-pages-brief.md and briefs/debates-brief.md; dispatch writers by page group
 
 # 5. Audit rules, check citations, lint and index
@@ -203,7 +205,7 @@ sources:
 | `check_wiki.py` | Check `brain.md`, wiki pages and staging for corrupt text, invalid locators, misquotes, speaker attribution and uncited claims in key sections |
 | `wave_report.py` | Check a finished wave (`--batches`, `--wave`). Match assignments to staging and pages, run `check_wiki.py` on both, and check protected pages |
 | `requote.py` | Re-anchor quotes (timestamps, `¶N` paragraph and `p. N` page locators) after a raw file is re-crawled |
-| `merge_staging.py` (persona), `merge_topic.py` (topic) | Pool ingest staging by concept → per-concept bundles |
+| `merge_staging.py` (persona), `merge_topic.py` (topic) | Pool ingest staging by concept → per-concept bundles. `preview [--diff]` lists the bundle files a rebuild would add, change and remove without writing them and saves a plan (`ingest/bundles-plan.yaml`); `apply --plan <id>` then writes exactly that, reports success only once those files are live (the plan stays, marked applied), and stops (preview again) if staging, `slug-map.yaml`, `ingest/bundles/` or anything else would change the result. Re-running `apply` after an interruption finishes the job or confirms it was done. `bundles` replaces `ingest/bundles/` all-or-nothing and keeps unrelated files in it: a failed or killed run leaves the last complete set usable (the next run tidies up), overlapping runs wait their turn, and `rule_status.py` always reads one complete set. Every concept slug (after `slug-map.yaml`) must be a plain file name: letters, digits, `-`, `_`, `.`, starting with a letter or digit, and no two may differ only in letter case (one file on Windows and macOS; map true duplicates to one slug to pool them). Otherwise `bundles` lists the bad slugs and where they came from and writes nothing (`survey` warns) |
 | `rule_status.py` | Recount rule status using expert evidence or current authoritative documents |
 | `skool_ingest_batches.py` | Cut a Skool brain into ingest batches (`--only-new` for refreshes) |
 

@@ -3,6 +3,7 @@
 Usage: python -I tools/rule_status.py --brain <brain> [--write]
 
 Use supporting points and quotes from the bundle. Without a bundle, use the page's attributed quotes.
+All bundles come from one complete merge run, even while a rebuild is publishing (brainlib.reading_dir).
 Both tools read `experts`, `expert_aliases`, `voice_aliases` and `hosts` from brain.md:
   consensus  2+ listed experts support the rule and no listed expert opposes it
   active     2+ independent voices (rule_status: voices), otherwise 2+ publishers or 3+ items
@@ -38,8 +39,14 @@ OFFICIAL_CONTRADICTION = re.compile(r"\bofficial\s+(?:contradiction|(?:source|po
 RAW_LINK = re.compile(r"\[\[((?:raw|library)/[^\]|#]+)")
 
 
-def evidence_for(brain, slug, body):
-    bundle = brainlib.load_yaml(brain / "ingest" / "bundles" / f"{slug}.yaml")
+def load_bundles(brain, slugs):
+    """Every requested bundle from one complete rebuild (never a mix of two), read while no rebuild can publish."""
+    with brainlib.reading_dir(brain / "ingest" / "bundles") as folder:
+        return {slug: brainlib.load_yaml(folder / f"{slug}.yaml") for slug in slugs}
+
+
+def evidence_for(brain, slug, body, bundles=None):
+    bundle = (load_bundles(brain, [slug]) if bundles is None else bundles).get(slug)
     if bundle is not None:
         evidence = (bundle.get("points") or []) + (bundle.get("quotes") or [])
         # Older bundles may carry only flat speaker and item lists.
@@ -119,18 +126,20 @@ def audit(brain, *, write):
     references = ReferenceSources(brain, settings) if reference_mode(settings) else None
     counts = {}
     protected = wiki_edits.protected_pages(brain) if write else set()
-    for page in sorted((brain / "wiki" / "rules").glob("*.md")):
+    pages = sorted((brain / "wiki" / "rules").glob("*.md"))
+    bundles = load_bundles(brain, [page.stem for page in pages])
+    for page in pages:
         text = page.read_text(encoding="utf-8")
         front, body = brainlib.split_frontmatter(text)
         old = front.get("status")
         if references is None:
-            evidence = evidence_for(brain, page.stem, body)
+            evidence = evidence_for(brain, page.stem, body, bundles)
             result = rule_evidence.assess(settings, evidence, front)
         else:
             workspace = brainlib.workspace(brain)
             page_evidence = [dict(row, item=rule_evidence.raw_item(workspace, row["raw"], brain))
                              for row in reference_quotes(body)]
-            evidence = evidence_for(brain, page.stem, "") or page_evidence
+            evidence = evidence_for(brain, page.stem, "", bundles) or page_evidence
             result = rule_evidence.assess(settings, evidence, front, references)
             cited = rule_evidence.assess(settings, page_evidence, front, references)
             if cited.superseded_only or (not page_evidence and result.superseded_only):
