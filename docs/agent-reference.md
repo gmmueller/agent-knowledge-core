@@ -168,7 +168,7 @@ sources:
     supersedes: doc-handbook-v1
 ```
 
-`supersedes` can be a source ID in the same file, a `publisher/source-id` for a library entry, or an ISO date (YYYY-MM-DD) matching exactly one `published` entry in the same file. Use an ID when editions share a date. A later date or higher version alone does not retire an edition. Use `stance: opposes` on dissenting rule evidence in staging, or add it after the citation on a rule quote when there is no bundle.
+`supersedes` can be a source ID in the same file, a `publisher/source-id` for a library entry, or an ISO date (YYYY-MM-DD) matching exactly one `published` entry in the same file. Use an ID when editions share a date. A later date or higher version alone does not retire an edition. Before moving citations to a new edition's capture, run `compare_captures.py` (see [move citations to a newer capture](documents.md#move-citations-to-a-newer-capture)). Use `stance: opposes` on dissenting rule evidence in staging, or add it after the citation on a rule quote when there is no bundle.
 
 ## Tools catalog
 
@@ -203,6 +203,7 @@ sources:
 | `check_wiki.py` | Check `brain.md`, wiki pages and staging for corrupt text, invalid locators, misquotes, speaker attribution and uncited claims in key sections |
 | `wave_report.py` | Check a finished wave (`--batches`, `--wave`). Match assignments to staging and pages, run `check_wiki.py` on both, and check protected pages |
 | `requote.py` | Re-anchor quotes (timestamps, `¶N` paragraph and `p. N` page locators) after a raw file is re-crawled |
+| `compare_captures.py` | Compare an older document capture with a newer one: what changed, and which citations are safe to move or need review. Changes no files. See [move citations to a newer capture](documents.md#move-citations-to-a-newer-capture) |
 | `merge_staging.py` (persona), `merge_topic.py` (topic) | Pool ingest staging by concept → per-concept bundles |
 | `rule_status.py` | Recount rule status using expert evidence or current authoritative documents |
 | `skool_ingest_batches.py` | Cut a Skool brain into ingest batches (`--only-new` for refreshes) |
