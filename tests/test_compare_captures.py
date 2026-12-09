@@ -530,6 +530,19 @@ class CompareCaptures(unittest.TestCase):
         self.assertEqual(reasons["¶9"][0], "already fails")
         self.assertIn("no block '¶9'", reasons["¶9"][1])
 
+    def test_a_citation_with_a_format_error_is_never_safe(self):
+        # check_wiki rejects both lines; dropping the error would report the unchanged ¶1 as safe to move.
+        old = self.capture("format-1.docx", ["First.", "Second."], slug="fm1")
+        new = self.capture("format-2.docx", ["First.", "Second."], slug="fm2")
+        self.brain("format", {"wiki/topics/format.md": self.topic(
+            old, f'> "Words in neither capture" ([[{old}]] @ ¶1)', f"- A claim. ([[{old}]] @ somewhere)")})
+        _, data = self.compare(old, new)
+        self.assertEqual(len(data["citations"]), 2)
+        self.assertFalse(any(c["safe"] for c in data["citations"]))
+        details = sorted(c["detail"] for c in data["citations"])
+        self.assertTrue(details[0].startswith("quote line needs a separator dash"), details)
+        self.assertTrue(details[1].startswith("raw link without a valid '@ <locator>'"), details)
+
     def test_captures_from_two_parser_versions_of_the_same_document(self):
         # After the DOCX parser stopped repeating merged cells, paragraph numbers after a merged table shift.
         docx = importlib.import_module("docx")

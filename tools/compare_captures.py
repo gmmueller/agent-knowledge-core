@@ -139,8 +139,15 @@ def changes(older, newer, pairs, removed, added):
     return rows
 
 
+LINK_TARGET = re.compile(r"\[\[((?:raw/|library/)[^\[\]|#]+?)(?:\|[^\]]*)?\]\]")
+
+
 def page_citations(brain, rel):
-    """Yield (page, line number, citation match, quote, speaker) for citations of rel, and pages listing rel."""
+    """Yield (page, line number, citation match, quote, speaker, problem) for citations of rel, and pages listing rel.
+
+    problem is the format error check_wiki reports for that citation (a quote line it can't parse, or a link to rel
+    without a valid locator, which has no citation match), or None.
+    """
     card = brain / "brain.md"
     for page in [card, *sorted(brainlib.wiki_pages(brain))]:
         if not page.is_file():
@@ -154,11 +161,20 @@ def page_citations(brain, rel):
             front = {}
         sources = front.get("sources") if isinstance(front, dict) else None
         if isinstance(sources, list) and any(str(source).removesuffix(".md") == rel for source in sources):
-            yield page, None, None, None, None
+            yield page, None, None, None, None, None
         for number, line in enumerate(text[offset:].splitlines(), text.count("\n", 0, offset) + 1):
-            for item in check_wiki.line_citations(line, page == card)[1]:
+            scan, found = check_wiki.line_citations(line, page == card)
+            # A quote line check_wiki can't parse fails as a whole; keep that error with its citations.
+            line_problem = next((item for item in found if isinstance(item, str) and item.startswith("quote line")),
+                                None)
+            for item in found:
                 if not isinstance(item, str) and item[0][1].removesuffix(".md") == rel:
-                    yield page, number, *item
+                    yield page, number, *item, line_problem
+            for link in check_wiki.RAW_LINK.finditer(scan):
+                target = LINK_TARGET.match(scan, link.start())
+                if (target and target[1].removesuffix(".md") == rel
+                        and not check_wiki.CITE.match(scan, link.start())):
+                    yield page, number, None, None, None, "raw link without a valid '@ <locator>'"
 
 
 def cite_errors(brain, capture, at, quote, speaker):
@@ -275,14 +291,18 @@ def compare(workspace, older, newer, brains):
     pairs, removed, added = align(older, newer)
     findings, listing = [], []
     for brain in brains:
-        for page, line, cite, quote, speaker in page_citations(brain, older.rel):
+        for page, line, cite, quote, speaker, problem in page_citations(brain, older.rel):
             name = page.relative_to(workspace).as_posix()
             if line is None:
                 listing.append(name)
                 continue
+            at = cite[2] if cite else "?"
+            if problem:
+                findings.append(Finding(name, line, at, quote, safe=False, reason="already fails", detail=problem))
+                continue
             verdict = classify(brain, older, newer, pairs, cite, quote, speaker)
             citation = moved_citation(cite, newer.rel, verdict["new_at"]) if verdict["safe"] else None
-            findings.append(Finding(name, line, cite[2], quote, citation=citation, **verdict))
+            findings.append(Finding(name, line, at, quote, citation=citation, **verdict))
     return changes(older, newer, pairs, removed, added), findings, listing
 
 
