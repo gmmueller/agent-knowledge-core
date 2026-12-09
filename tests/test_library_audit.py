@@ -1808,6 +1808,44 @@ class LibraryAudit(unittest.TestCase):
         self.assertTrue(all(change["to"] == f"library/acme/raw/web/{newer.name}" for s in edits for change in s["changes"]))
         self.step(report, "record")
 
+    def test_checklist_does_not_repoint_citations_at_an_edited_recapture(self):
+        # The cited capture is intact; its newer recapture was edited after capture. Pointing citations at the
+        # damaged file (or recording its hashes) would accept the damage: capture the item again first.
+        newer = self.ws.capture("acme", "web", "web-alpha", "Alpha", name="00000000-alpha-recapture-20260102.md",
+                                supersedes="00000000-alpha.md")
+        subprocess.run([sys.executable, "-X", "utf8", "-I", str(REPO / "tools" / "raw_guard.py"), "--workspace",
+                        str(self.root), "record", "--init"], check=True, capture_output=True)
+        with open(newer, "a", encoding="utf-8") as handle:
+            handle.write("edited\n")
+        _, report = self.run_audit()
+        self.finding(report, "capture-changed")
+        everything = json.dumps(report["checklist"])
+        self.assertNotIn(f"at library/acme/raw/web/{newer.name}", everything)  # no repoint to the damaged file
+        self.assertFalse([s for s in report["checklist"] if s["kind"] in ("edit", "requote")])
+        capture = self.step(report, "capture", do="acme/web-alpha")
+        self.assertIn("--recapture", capture["commands"][0])
+        record = self.step(report, "record")
+        self.assertIn(capture["id"], record["after"])
+        superseded = {f["id"] for f in report["findings"] if f["code"] == "reference-superseded"}
+        self.assertTrue(superseded)
+        self.assertLessEqual(superseded, set(capture["fixes"]))  # the citations wait for the new capture
+
+    def test_checklist_does_not_publish_the_brain_card_as_a_wiki_page(self):
+        # The card cites the deleted beta capture, which has a recapture: its citation is repointed by hand,
+        # not by wiki_edits.py write (that would create wiki/brain.md and leave the card unchanged).
+        self.build_attention_example(protect_b=True)
+        with open(self.root / "topic-b" / "brain.md", "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(f"\n- Rule. ([[{BETA[:-3]}]] @ ¶1)\n")
+        self.ws.capture("acme", "web", "web-beta", "Beta", name="00000000-beta-recapture-20260102.md",
+                        supersedes="00000000-beta.md")
+        _, report = self.run_audit()
+        edit = self.step(report, "edit", do="topic-b")
+        self.assertIn("brain.md", [c["page"] for c in edit["changes"]])
+        self.assertFalse([c for c in edit["commands"] if " brain.md " in c])
+        self.assertIn("brain.md: the brain card is not a wiki page; edit it directly (wiki_edits.py only publishes "
+                      "pages inside wiki/)", edit["details"])
+        self.assertTrue(all(" wiki/" in c for c in edit["commands"]), edit["commands"])
+
     def test_checklist_with_an_edit_pass_already_open(self):
         self.build_attention_example(protect_b=True)
         subprocess.run([sys.executable, "-X", "utf8", "-I", str(REPO / "tools" / "wiki_edits.py"), "--brain",

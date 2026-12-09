@@ -2173,7 +2173,10 @@ class Planner:
         pub = self.audit.publishers.get(publisher)
         if pub and len(pub.fetched.get(path, [])) > 1:
             return [self.rehash(row, pub, path)] + self.record(row)
-        others = [c for c in (pub.valid(item) if pub else []) if f"library/{publisher}/raw/{c.rel}" != path]
+        # Only a current capture replaces it: an older one it superseded would take citations backwards, and
+        # accepting the edited newest capture would keep the damage as the item's capture.
+        others = [c for c in (pub.valid(item) if pub else [])
+                  if f"library/{publisher}/raw/{c.rel}" != path and not c.superseded]
         if others:  # already captured again (a dated recapture): move citations off the edited file, then accept it
             return self.repoint(row, path, f"library/{publisher}/raw/{others[0].rel}") + self.record(row)
         keys, same_path = self.capture(row, publisher, item, replacing=path)
@@ -2204,6 +2207,10 @@ class Planner:
         newer = row.get("message", "").split("superseded by ", 1)[-1].split(" ", 1)[0]
         if not newer.startswith("raw/"):
             return [self.decide(row, ("review", row["id"]), f"Review: {row['message']}")]
+        pub = self.audit.publishers.get(file_publisher(path) or "")
+        if pub and newer[len("raw/"):] in pub.changed:  # the newer capture was edited: repair it first, and the
+            # audit after its new capture names the citations' target (the cited capture is intact meanwhile)
+            return self.plan_capture_changed({**row, "path": f"library/{pub.name}/{newer}"})
         return self.repoint(row, path, f"library/{file_publisher(path)}/{newer}")
 
     def plan_capture_unrecorded(self, row):
@@ -2406,6 +2413,10 @@ class Planner:
             step["details"] += [f"{page}: replace [[{old[:-3]}]] with [[{new[:-3]}]] (and `{old}` with `{new}` in "
                                 f"`sources:`, if it is listed there)"
                                 for page in pages for where, old, new in changes if where == page]
+            cards = [page for page in pages if not page.startswith("wiki/")]
+            step["details"] += [f"{page}: the brain card is not a wiki page; edit it directly (wiki_edits.py only "
+                                "publishes pages inside wiki/)" for page in cards]
+            pages = [page for page in pages if page not in cards]
             if self.protected(brain):  # the pass is begun by its own step (or is open already): write only
                 owned = self.owner_edited(brain)
                 proposed = [page for page in pages if page in owned or brain in self.unknown_owned]
