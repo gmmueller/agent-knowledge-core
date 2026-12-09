@@ -215,6 +215,26 @@ class DocumentCapture(unittest.TestCase):
         for number in range(1, 6):
             self.assertIn(f"**[p. {number}]** (model reading) Model read the page Page {number}.", body)
 
+    def test_pdf_model_reports_progress_after_each_completed_slice(self):
+        src = self.make_pdf("guide.pdf", [(f"Page {number}", 0) for number in range(1, 6)])
+
+        def read(*args, **kwargs):
+            payload = self.fake_page_readings(*args, **kwargs)
+            if any(page["text"] == "Model read the page Page 4." for page in payload["pages"]):
+                raise OSError("request failed")
+            return payload
+
+        self.fake_pdf_provider(read)
+        with patch.object(docs, "PDF_MAX_SLICE_PAGES", 2), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            docs.capture("standards", src)
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            "progress: guide.pdf: read 2 of 5 pages with the model",
+            "progress: guide.pdf: read 3 of 5 pages with the model",
+            "progress: guide.pdf: read 4 of 5 pages with the model",
+            "progress: guide.pdf: read 5 of 5 pages with the model",
+            "warning: guide.pdf: p. 4: PDF model reading failed (could not read the page); using quick text",
+        ])
+
     def test_pdf_model_slice_omits_unselected_pages_referenced_by_links(self):
         src = self.make_pdf("guide.pdf", [("Short.", 0), ("A separate page linked from the short page.", 0)])
         pymupdf = self.optional("pymupdf")
@@ -252,7 +272,7 @@ class DocumentCapture(unittest.TestCase):
         with patch("sys.stderr", new_callable=io.StringIO) as stderr:
             partial = docs.capture("standards", src)
         self.assertEqual(fake.call_count, 2)
-        self.assertEqual(stderr.getvalue().splitlines(), [
+        self.assertEqual([line for line in stderr.getvalue().splitlines() if not line.startswith("progress: ")], [
             "warning: guide.pdf: p. 1: PDF model reading failed (could not read the page); using quick text",
         ])
         self.assertIn("**[p. 1]** Keep this line.", partial.read_text(encoding="utf-8"))
