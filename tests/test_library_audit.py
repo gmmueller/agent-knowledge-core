@@ -457,6 +457,14 @@ class LibraryAudit(unittest.TestCase):
         self.assertIn("catalogue lists its URL as `web-gamma`", hint["message"])
         self.assertEqual(hint["path"], drifted.relative_to(self.root).as_posix())
 
+    def test_a_capture_catalogued_during_the_audit_is_uncertain(self):
+        self.ws.capture("acme", "web", "web-orphan", "Orphan")
+        _, during = self.audit_with_change("after topic-b", lambda: self.ws.append_catalogue(
+            "acme", "web-orphan\tpost\tOrphan\t\t\t\thttps://acme.example/orphan\tacme-blog\t"))
+        orphan = self.finding(during, "raw-not-in-catalogue", item="acme/web-orphan")
+        self.assertEqual(orphan["certainty"], "uncertain")  # its row was added while the audit ran
+        self.assertIn("its inputs changed during the audit", orphan["message"])
+
     def test_raw_changed_after_capture(self):
         with open(self.root / BETA, "a", encoding="utf-8") as handle:
             handle.write("**[¶3]** Added by hand.\n")

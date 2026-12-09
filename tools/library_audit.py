@@ -1389,7 +1389,9 @@ class Audit:
         for capture in pub.captures.values():
             if not capture.item:
                 continue
-            where = dict(publisher=pub.name, item=capture.item, path=self.rel(raw / capture.rel))
+            # Both checks compare the capture with the catalogue as read: a mid-run catalogue change demotes them.
+            where = dict(publisher=pub.name, item=capture.item, path=self.rel(raw / capture.rel),
+                         files={self.rel(pub.folder / "catalogue.tsv")})
             row = pub.rows.get(capture.item)
             url = str(capture.front.get("url") or "").strip()
             if row is None:
