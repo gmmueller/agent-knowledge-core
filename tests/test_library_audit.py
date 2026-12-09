@@ -1874,6 +1874,19 @@ class LibraryAudit(unittest.TestCase):
         requote = self.step(report, "requote", do="library/bravo/raw/book/handbook.md")
         self.assertIn(begin["id"], requote["after"])
         self.assertIn(requote["id"], self.step(report, "close", do="topic-b")["after"])
+        self.assertFalse([c for c in requote["commands"] if " propose " in c])
+        # Its owner edits the page: requote.py --apply would skip it, so its quotes are proposed.
+        with open(self.root / "topic-b" / "wiki" / "topics" / "shared.md", "a", encoding="utf-8", newline="\n") as f:
+            f.write("- An owner's note.\n")
+        _, report = self.run_audit()
+        requote = self.step(report, "requote", do="library/bravo/raw/book/handbook.md")
+        self.assertEqual(requote["commands"][2:], [
+            f"python -X utf8 -I tools/wiki_edits.py --brain {self.root.as_posix()}/topic-b propose "
+            "wiki/topics/shared.md --from <draft.md> --why <why>"])
+        self.assertIn("wiki/topics/shared.md: requote.py --apply skips it (its owner edited it): draft its "
+                      "re-anchored quotes and propose them; the owner reviews them (wiki_edits.py review, then "
+                      "approve or reject)", requote["details"])
+        self.assert_commands_are_real(report)
 
     def test_checklist_with_an_edit_pass_already_open(self):
         self.build_attention_example(protect_b=True)

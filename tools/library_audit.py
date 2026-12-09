@@ -2443,6 +2443,15 @@ class Planner:
             step["do"] = (f"Re-anchor {brain}'s quotes on {file}: the first command lists what it would change, "
                           "--apply changes what matches closely enough (lower matches are listed for you to fix)")
             step["commands"] = [base, base + " --apply"]
+            if self.protected(brain):  # requote.py --apply skips owner-edited pages: propose their quotes instead
+                owned = self.owner_edited(brain)
+                proposed = [page for page in step["data"]["pages"] if page.startswith("wiki/")
+                            and (page in owned or brain in self.unknown_owned)]
+                step["commands"] += [command("wiki_edits", "--brain", self.brain_path(brain), "propose", page,
+                                             "--from", "<draft.md>", "--why", "<why>") for page in proposed]
+                step["details"] += [f"{page}: requote.py --apply skips it (its owner edited it): draft its re-anchored "
+                                    "quotes and propose them; the owner reviews them (wiki_edits.py review, then "
+                                    "approve or reject)" for page in proposed]
         elif kind == "capture" and len(step["brains"]) > 1:
             step["do"] += f" (once, for {', '.join(sorted(step['brains']))})"
 
