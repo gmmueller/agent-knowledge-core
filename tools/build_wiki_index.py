@@ -8,7 +8,6 @@ Durations given in seconds in source-page frontmatter are rewritten as m:ss / h:
 """
 import argparse
 import collections
-import datetime as dt
 import pathlib
 import re
 import sys
@@ -140,14 +139,11 @@ def rebuild(brain) -> None:
     for name, lines in (("index.md", out), ("sources-index.md", source_out)):
         content = "\n".join(lines)
         if name in protected:
-            proposal = brain / "ingest" / "proposals" / "wiki" / name
-            if proposal.exists() and not proposal.read_text(encoding="utf-8").startswith(AUTO_PROPOSAL):
-                # A proposal filed with `wiki_edits.py propose` is awaiting review: never overwrite it.
+            if write_index_proposal(brain, name, content, base=initial_digest(current, name)):
+                print(f"{name} has human edits; proposal: ingest/proposals/wiki/{name}")
+            else:
                 print(f"{name} has human edits and an open proposal (ingest/proposals/wiki/{name}); "
                       "rebuild not written. Resolve that proposal, then rebuild.")
-                continue
-            brainlib.write_text(proposal, f"{AUTO_PROPOSAL}\n\nDate: {dt.date.today().isoformat()}\nPage: wiki/{name}\nWhy: index has human edits; review before replacing.\n\n---\n\n" + content)
-            print(f"{name} has human edits; proposal: ingest/proposals/wiki/{name}")
         else:
             written[name] = wiki_edits.write_page(brain, name, content, expected=initial_digest(current, name),
                                                  require_pass=False)
@@ -155,6 +151,25 @@ def rebuild(brain) -> None:
     total = sum(len(v) for v in by_type.values())
     source_total = sum(len(items) for modules in sources.values() for items in modules.values())
     print(f"index.md: {total} concept pages; sources-index.md: {source_total} source pages; normalised {fixed} durations")
+
+
+def write_index_proposal(brain, name, content, *, base):
+    """Create or refresh this tool's proposal for a protected index; False if another proposal is waiting.
+
+    Holds the edit lock and replaces the file atomically, so an approval never reads a partial or changing file.
+    A refreshed proposal has a new proposal version, so approving an earlier review of it is refused.
+    """
+    proposal = wiki_edits.proposals_root(brain) / "wiki" / name
+    with wiki_edits.hashes.locked(wiki_edits.manifest(brain)):
+        if proposal.exists() and not proposal.read_text(encoding="utf-8").startswith(AUTO_PROPOSAL):
+            return False  # a proposal filed with `wiki_edits.py propose` is awaiting review: never overwrite it
+        # The rebuild decided from its starting snapshot, so that is the version this proposal replaces.
+        filed = wiki_edits.page_hash(brain / "wiki" / name)
+        proposal.parent.mkdir(parents=True, exist_ok=True)
+        brainlib.atomic_write(proposal, wiki_edits.proposal_text(
+            name, content, base=base, filed=filed.digest if filed else None,
+            title=AUTO_PROPOSAL, why="index has human edits; review before replacing."))
+    return True
 
 
 def initial_digest(current, name):

@@ -257,7 +257,7 @@ Then open the brain folder in Obsidian via **Open folder as vault**. Setup hides
   <tr>
     <td><code>wiki/</code></td>
     <td>Shared (LLM + you)</td>
-    <td>Edit freely between agent passes. <code>wiki_edits.py</code> detects your edits and protects them — agents save updates as proposals under <code>ingest/proposals/</code> instead of overwriting.</td>
+    <td>Edit freely between agent passes. <code>wiki_edits.py</code> detects your edits and protects them — agents save updates as proposals under <code>ingest/proposals/</code> instead of overwriting. <code>wiki_edits.py review</code> shows each proposal's diff and prints the <code>approve</code> command for exactly what you reviewed; use <code>reject</code> to decline. For a batch, <code>plan</code> saves every diff and blocker in one file and <code>approve-plan</code> publishes exactly that plan (<a href="docs/proposal-review-example.md">example</a>).</td>
   </tr>
   <tr>
     <td><code>notes/</code></td>
