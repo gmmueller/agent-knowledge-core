@@ -18,11 +18,125 @@ When setting up a new private workspace:
 
 The orchestrator gives each worker its own draft folder outside `wiki/`, such as `<brain>/ingest/drafts/<worker>/` or a folder in the system temp directory. Save each full page there and publish it from the draft.
 
+Before reading a page you will redraft, capture its version and keep it with the draft:
+
 ```sh
-python -X utf8 -I tools/wiki_edits.py --brain "<brain>" write "<page>" --from "<draft-folder>/<draft>.md"
+python -X utf8 -I tools/wiki_edits.py --brain "<brain>" version "<page>"
 ```
 
-Use the same command for `wiki/hot.md` and `wiki/log.md`. It checks for owner edits just before replacing the page and registers the published version. If the write is refused, keep the draft and file it with `wiki_edits.py --brain <brain> propose <page> --from <draft> --why "<reason>"`. The index builder and wiki maintenance tools use the same guard. For an intentional deletion, use `mark-written <page> --deleted` after removing the page.
+It prints the page's full version (a SHA-256 digest), or `none` if the page does not exist yet. Run it **before** reading the page. If the page changes in between, the draft is only marked out of date; capturing after reading could hide a newer edit. Pass the version as `--base` when you publish:
+
+```sh
+python -X utf8 -I tools/wiki_edits.py --brain "<brain>" write "<page>" --from "<draft-folder>/<draft>.md" --base "<version>"
+```
+
+Use the same command for `wiki/hot.md` and `wiki/log.md`. It checks for owner edits just before replacing the page and registers the published version. With `--base`, it also refuses if the page changed since you read it, including writes by another worker. In that case, capture the version again, re-read the page and redraft. If the write is refused because the page is protected, keep the draft and file it with the same version:
+
+```sh
+python -X utf8 -I tools/wiki_edits.py --brain "<brain>" propose "<page>" --from "<draft-folder>/<draft>.md" --base "<version>" --why "<reason>"
+```
+
+The proposal records the version the draft started from (`Drafted-from`) and the page version when it was filed (`Filed-against`). If the page changed while you were drafting, `propose` still files it and warns that it is stale. Redraft from the current page instead of leaving it for review. Without `--base`, the proposal is filed with an unknown base. Edits made while you drafted cannot be detected, so review shows it as `unverified` and the owner must find newer changes in the diff. `write` without `--base` keeps its owner-edit check. The index builder and wiki maintenance tools use the same guard. For an intentional deletion, use `mark-written <page> --deleted` after removing the page.
+
+### Reviewing proposals
+
+Proposals are decided by the owner between agent passes. Agents may list and review them, but only the owner approves or rejects.
+
+```sh
+python -X utf8 -I tools/wiki_edits.py --brain "<brain>" review                      # every open proposal
+python -X utf8 -I tools/wiki_edits.py --brain "<brain>" review "<page-or-proposal>"
+python -X utf8 -I tools/wiki_edits.py --brain "<brain>" reject "<page-or-proposal>" --why "<reason>"
+```
+
+`review` prints each proposal's state, its versions and a diff from the current page to the proposed page. It exits with 1 when any proposal is stale, unverified or invalid. For each proposal that can be approved, it ends the header with the command that approves exactly what you just reviewed:
+
+```text
+Approve what you reviewed: /usr/bin/python3 -X utf8 -I /home/me/agent-knowledge-core/tools/wiki_edits.py --brain /home/me/my-brains/my-topic approve ingest/proposals/wiki/topics/example.md --page-version 3fa5c0d1e2b4 --proposal-version 9c41a7e0b2d8
+```
+
+Copy everything after `Approve what you reviewed:` and run it. Printed commands name the Python interpreter, the tool and the brain by absolute path, quoted for the shell, so they work from any folder. Proposal and plan paths in them are relative to the brain, and the tool looks for them there first. On Windows, a command whose interpreter path needs quotes starts with PowerShell's `&` call operator. The `approve` line has this form:
+
+```sh
+python -X utf8 -I tools/wiki_edits.py --brain "<brain>" approve "<proposal>" --page-version "<page version>" --proposal-version "<proposal version>"
+```
+
+`approve` requires both versions. The page version is the wiki page you compared against, or `none` for a new page. The proposal version covers the whole proposal file, header and content. Approval is refused if either one changed after your review, for example if you or an agent edited the proposal or `build_wiki_index.py` refreshed an index proposal. Review it again and use the new command. Both versions are checked again just before the page is replaced. If the proposal changes after the page is published, it stays open as a new proposal.
+
+| State | Meaning | `approve` |
+|---|---|---|
+| `ready` | The page still matches the version the draft started from | Applies the reviewed proposal |
+| `unverified` | The draft's base is unknown: older proposals, or `propose` without `--base` | Applies the reviewed proposal; check the diff for newer page changes the draft would undo |
+| `identical` | The page already has the proposed content | Closes it without writing |
+| `stale` | The page changed since the draft started (or, for an unknown base, since filing) | Refused; reject it and ask for a redraft |
+| `invalid` | The proposal file cannot be parsed | Refused; reject it |
+
+Approval is also refused while an agent pass is open. An approved page keeps owner protection; `approve` prints the `accept` command that lets agents write it directly. This includes approved index proposals, so `build_wiki_index.py` can write the index again. To change a proposal before approving it, edit the proposal file, review it again and use the new command. `approve` and `reject` move the proposal to `ingest/proposals-closed/`, recording the decision, time, any reason and the text that was decided.
+
+### Reviewing a group of proposals
+
+To review several proposals together, save a review plan and approve it in one command:
+
+```sh
+python -X utf8 -I tools/wiki_edits.py --brain "<brain>" plan                                  # every open proposal
+python -X utf8 -I tools/wiki_edits.py --brain "<brain>" plan "<page-or-proposal>" "<page-or-proposal>" ...
+python -X utf8 -I tools/wiki_edits.py --brain "<brain>" approve-plan "<plan>" --plan-version "<plan version>"
+```
+
+`plan` writes a Markdown file to `ingest/review-plans/` (or `--out <file>`) and prints one line per proposal. The file opens with a summary table. Each proposal then has its own section: the target page and its version, the proposal version, why it was filed, its state, anything that blocks approval, notes, and the diff. A data block at the end lists the versions that `approve-plan` checks. Planning never changes the wiki or the queue.
+
+A proposal blocks approval if it is `stale`, `invalid`, or one of two or more selected proposals for the same page. `unverified` and `identical` proposals are noted but not blocked. If nothing is blocked, `plan` prints the command that approves exactly that file:
+
+```text
+Approve this exact plan: /usr/bin/python3 -X utf8 -I /home/me/agent-knowledge-core/tools/wiki_edits.py --brain /home/me/my-brains/my-topic approve-plan ingest/review-plans/20261206-221652.md --plan-version 79c6b0c9efb9
+```
+
+Otherwise it prints a runnable `plan` command for the proposals without blockers (`To plan only the others:`). Reject the blocked ones or ask for redrafts, as for single proposals.
+
+`approve-plan` checks the whole plan before it publishes anything. It is refused when:
+
+- the plan file changed after it was created (any edit changes its version),
+- the plan lists blocked proposals,
+- an agent pass is open, or an earlier approval is unfinished.
+
+It stops before publishing anything when:
+
+- two proposals target the same page,
+- any proposal changed, was closed or became stale, or
+- any target page changed since the plan was made.
+
+When the checks pass, it saves the approval journal and stages every page. It then checks every page and proposal again and replaces the pages. A disk error or change found before the first replacement publishes nothing. If a page changes in the moment between two replacements, it stops there: the pages already published are recorded, the rest stay open, and the output lists both. Each approved proposal gets its own record in `ingest/proposals-closed/`, naming the plan. Approved pages keep owner protection, as with `approve`.
+
+For a full walkthrough with every proposal state, see the [proposal review example](proposal-review-example.md).
+
+### Recovering an interrupted approval
+
+Before `approve` or `approve-plan` publishes anything, it saves the approval in `ingest/approval-in-progress.json`. For each proposal, the journal holds the approved text, the page versions before and after, and the record it will write. It then publishes the pages, writes the decision records, removes the proposals from the open queue, and deletes the journal. If the process is killed, the machine loses power, or the disk fills or refuses a write partway through, the journal remains. `approve` then stops with a message naming `recover`.
+
+While the journal exists, `review` and `status` show the interrupted approval first. `approve`, `approve-plan`, `reject` and `plan` are refused. `review` reports one of four outcomes for each proposal in the approval:
+
+```text
+Interrupted approval (started 2026-05-04T10:15:02): ingest/proposals/wiki/topics/example.md for wiki/topics/example.md
+  Published: yes. wiki/topics/example.md has the approved text (version 3fa5c0d1e2b4).
+  Finish it: /usr/bin/python3 -X utf8 -I /home/me/agent-knowledge-core/tools/wiki_edits.py --brain /home/me/my-brains/my-topic recover
+```
+
+| `Published:` | What happened | What `recover` does |
+|---|---|---|
+| `yes` | The page has the approved text | Writes the decision record and closes the proposal |
+| `yes, as version …` and changed since | The approval published the page, then someone edited it | Same, keeping the newer page; the record notes the later edit |
+| `no` | The approval stopped before publishing | Removes the journal; the proposal stays open |
+| `unconfirmed` | The page changed before the approval recorded that it had published | Keeps the page and the proposal; saves the approval text as an `.interrupted.md` record |
+
+To recover:
+
+1. Fix the cause if there was one, such as freeing disk space.
+2. Run `python -X utf8 -I tools/wiki_edits.py --brain "<brain>" review` to see what was published.
+3. Run the printed `Finish it:` command (or `python -X utf8 -I tools/wiki_edits.py --brain "<brain>" recover`). It prints the outcome and the record it wrote.
+4. If the outcome was `no` or `unconfirmed`, review the proposal again. Then approve it with the new command `review` prints, or reject it. For an interrupted plan, `recover` finishes the published proposals and keeps the rest open; plan those again.
+
+Do not re-run the old approve command and do not restore the page by hand. `recover` never writes the wiki page, so nothing is published twice and a newer edit is never overwritten. Each step can be repeated; if `recover` is itself interrupted, run it again. The decision record always holds the approved text from the journal. If the proposal changed after it was approved, for example because `build_wiki_index.py` refreshed an index proposal, it stays open as a new proposal. The page keeps owner protection like any approved page, and rebuilds leave it unrecorded until you run `accept <page>`.
+
+If `approval-in-progress.json` is damaged, every command that reads it stops and names the file. It still holds the approved text: compare it with the page, save the decision by hand in `ingest/proposals-closed/`, then delete the file.
 
 Closing the pass runs `check_wiki.py` page checks on matching registered content pages. Warnings print and errors keep the pass open. The close lists undeclared changes and changes that differ from registered output as `left unrecorded`. They remain protected. The owner can acknowledge them with `wiki_edits.py --brain <brain> accept <page>`. For an older pass missing a snapshot of a protected page, have the owner accept that page by name before closing.
 
@@ -168,7 +282,7 @@ sources:
     supersedes: doc-handbook-v1
 ```
 
-`supersedes` can be a source ID in the same file, a `publisher/source-id` for a library entry, or an ISO date (YYYY-MM-DD) matching exactly one `published` entry in the same file. Use an ID when editions share a date. A later date or higher version alone does not retire an edition. Use `stance: opposes` on dissenting rule evidence in staging, or add it after the citation on a rule quote when there is no bundle.
+`supersedes` can be a source ID in the same file, a `publisher/source-id` for a library entry, or an ISO date (YYYY-MM-DD) matching exactly one `published` entry in the same file. Use an ID when editions share a date. A later date or higher version alone does not retire an edition. Before moving citations to a new edition's capture, run `compare_captures.py` (see [move citations to a newer capture](documents.md#move-citations-to-a-newer-capture)). Use `stance: opposes` on dissenting rule evidence in staging, or add it after the citation on a rule quote when there is no bundle.
 
 ## Tools catalog
 
@@ -203,6 +317,7 @@ sources:
 | `check_wiki.py` | Check `brain.md`, wiki pages and staging for corrupt text, invalid locators, misquotes, speaker attribution and uncited claims in key sections |
 | `wave_report.py` | Check a finished wave (`--batches`, `--wave`). Match assignments to staging and pages, run `check_wiki.py` on both, and check protected pages |
 | `requote.py` | Re-anchor quotes (timestamps, `¶N` paragraph and `p. N` page locators) after a raw file is re-crawled |
+| `compare_captures.py` | Compare an older document capture with a newer one: what changed, and which citations are safe to move or need review. Changes no files. See [move citations to a newer capture](documents.md#move-citations-to-a-newer-capture) |
 | `merge_staging.py` (persona), `merge_topic.py` (topic) | Pool ingest staging by concept → per-concept bundles |
 | `rule_status.py` | Recount rule status using expert evidence or current authoritative documents |
 | `skool_ingest_batches.py` | Cut a Skool brain into ingest batches (`--only-new` for refreshes) |
@@ -213,7 +328,7 @@ sources:
 |---|---|
 | `lint_wiki.py`, `build_wiki_index.py` | Broken links, orphans, rule status, slug drift (`--fix-slug-map`), human edit and proposal warnings, errors for changed captures; rebuild `wiki/index.md` (concepts, plus `notes/` under **Your notes**) and `wiki/sources-index.md` (sources), and record the wiki baseline |
 | `obsidian_setup.py` | Configure a brain folder in place as its own Obsidian vault (`.obsidian/` settings, `notes/`, topic-brain `library` link, `.gitignore`; `--workspace <ws> --all [--gitignore-hub] [--reset]` also writes `.cores-hub/`) |
-| `wiki_edits.py` | Detect and protect human edits in `wiki/` (`record --init`, `begin`, `status`, `write`, `mark-written`, `record`, `propose`, `proposals`, `accept`) |
+| `wiki_edits.py` | Detect and protect human edits in `wiki/` (`record --init`, `begin`, `status`, `version`, `write`, `mark-written`, `record`, `propose`, `proposals`, `accept`) and let the owner decide proposals (`review`, `approve`, `reject`, `plan` and `approve-plan` for several at once, and `recover` for an interrupted approval) |
 | `raw_guard.py` | Record capture hashes and check for edited, deleted or unrecorded captures. Workspace checks cover the library and each brain |
 | `library_audit.py` | Read-only workspace audit: each publisher's catalogue against its raw captures, sources and capture hashes, plus every brain's `selection.yaml`, library citations and source-page items. Keeps confirmed problems (`integrity`, `warning`, `pending`) apart from open questions (`uncertain` ownership of a missing capture, files it could not check), and shows each affected item's data, captures and evidence in one place, as text or `--json`. Brains sharing the library see each problem once, marked with every affected brain, item and citation; `--brain` / `--publisher` only select from the full report. Files that change while it runs are listed as "changed during the audit", and no confirmed loss, owner or problem rests on them. A "what needs attention" repair checklist (text and JSON) lists confirmed problems first with the brains they reach, then shared, ordered steps (one capture per source, one edit pass per brain) with what each waits for, as commands for these tools; where an outcome decides the next steps it stops at a checkpoint instead of guessing. The audit never runs them; `tests/walkthrough_library_audit.py` follows a checklist to a clean workspace. Damaged files never stop it. Exits `1` on confirmed integrity problems (`--strict`: warnings too), otherwise `2` if a question is open or on usage errors. Never repairs; `tests/verify_library_audit.py` checks it end to end |
 | `content_hashes.py` | Shared SHA-256 hash-manifest and file-lock helpers used by `wiki_edits.py` and `raw_guard.py` |
