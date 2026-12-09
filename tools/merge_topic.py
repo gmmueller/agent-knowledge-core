@@ -10,6 +10,8 @@ frontmatter) and speaker. Rule status uses the same supporting evidence and brai
 Listed expert opposition is flagged for review. Locked statuses and expert brains' contested statuses are kept.
 Reference brains count current authoritative documents and explicit opposition from those documents.
 Also writes _conflicts.yaml, _examples.yaml, _speaker_doubts.yaml, _findings.yaml, _tropes.yaml and _equipment.yaml pooled from all batches.
+Concept slugs must be plain file names (brainlib.slug_problem) that stay distinct on case-insensitive Windows and
+macOS (brainlib.name_key); `bundles` refuses to run while any is not, and `survey` warns.
 """
 import argparse
 import collections
@@ -40,10 +42,11 @@ def load(brain: pathlib.Path, local_raw: bool = False):
             for e in data.get(key) or []:
                 extras[key].append({**(e if isinstance(e, dict) else {"text": e}), "batch": batch})
         for c in data.get("concepts") or []:
-            slug = slug_map.get(c.get("slug"), c.get("slug"))
+            slug = slug_map.get(brainlib.slug_key(c.get("slug")), brainlib.slug_key(c.get("slug")))
             b = concepts.setdefault(slug, {"slug": slug, "types": collections.Counter(), "names": [], "aliases": set(),
                                            "evidence": collections.Counter(), "freshness": collections.Counter(),
-                                           "summaries": [], "points": [], "quotes": [], "batches": set()})
+                                           "summaries": [], "points": [], "quotes": [], "batches": set(),
+                                           "originals": set()})
             b["types"][c.get("type")] += 1
             b["evidence"][c.get("evidence")] += 1
             b["freshness"][c.get("freshness")] += 1
@@ -55,6 +58,7 @@ def load(brain: pathlib.Path, local_raw: bool = False):
             if c.get("summary"):
                 b["summaries"].append({"batch": batch, "text": c["summary"]})
             b["batches"].add(batch)
+            b["originals"].add(brainlib.slug_key(c.get("slug")))
             for kind in ("points", "quotes"):
                 for p in c.get(kind) or []:
                     cite = p.get("cite") or {}
@@ -96,21 +100,28 @@ def main() -> None:
     settings = brainlib.read_frontmatter(brain / "brain.md")
     references = ReferenceSources(brain, settings) if reference_mode(settings) else None
     concepts, extras = load(brain, local_raw=references is not None)
-    bundles = {slug: finish(b, brain, settings, references) for slug, b in concepts.items() if slug}
+    origins = {slug: brainlib.slug_origin(slug, b["batches"], b["originals"]) for slug, b in concepts.items() if slug}
+    bundles = {slug: finish(b, brain, settings, references) for slug, b in concepts.items()
+               if slug and not brainlib.slug_problem(slug)}
+    out = brain / "ingest" / "bundles"
+    kept = [p.name for p in brainlib.carried_over(out)]
     if mode == "survey":
+        if report := brainlib.slug_report("merge_topic.py", origins, brainlib.SLUGS_WILL_REFUSE, kept):
+            print(report, file=sys.stderr)
         print(f"{'slug':48} {'type':10} items experts pts qts status")
         for s, b in sorted(bundles.items(), key=lambda kv: (kv[1]["type"], -len(kv[1]["items"]), kv[0])):
             print(f"{s:48} {b['type']:10} {len(b['items']):5} {len(b['experts']):7} {len(b['points']):3} "
                   f"{len(b['quotes']):3} {b.get('status', '')}")
         print(f"\n{len(bundles)} concepts; " + ", ".join(f"{k}: {len(v)}" for k, v in extras.items()))
         return
-    out = brain / "ingest" / "bundles"
+    if report := brainlib.slug_report("merge_topic.py", origins, brainlib.SLUGS_REFUSED, kept):
+        raise SystemExit(report)
     out.mkdir(parents=True, exist_ok=True)
     for old in out.glob("*.yaml"):
         old.unlink()
     for slug, b in bundles.items():
-        (out / f"{slug}.yaml").write_text(yaml.safe_dump(b, sort_keys=False, allow_unicode=True, width=120),
-                                          encoding="utf-8", newline="\n")
+        brainlib.slug_file(out, slug).write_text(yaml.safe_dump(b, sort_keys=False, allow_unicode=True, width=120),
+                                                 encoding="utf-8", newline="\n")
     for key, rows in extras.items():
         (out / f"_{key}.yaml").write_text(yaml.safe_dump(rows, sort_keys=False, allow_unicode=True, width=120),
                                           encoding="utf-8", newline="\n")

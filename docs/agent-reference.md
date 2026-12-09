@@ -318,7 +318,7 @@ sources:
 | `wave_report.py` | Check a finished wave (`--batches`, `--wave`). Match assignments to staging and pages, run `check_wiki.py` on both, and check protected pages |
 | `requote.py` | Re-anchor quotes (timestamps, `¶N` paragraph and `p. N` page locators) after a raw file is re-crawled |
 | `compare_captures.py` | Compare an older document capture with a newer one: what changed, and which citations are safe to move or need review. Changes no files. See [move citations to a newer capture](documents.md#move-citations-to-a-newer-capture) |
-| `merge_staging.py` (persona), `merge_topic.py` (topic) | Pool ingest staging by concept → per-concept bundles |
+| `merge_staging.py` (persona), `merge_topic.py` (topic) | Pool ingest staging by concept → per-concept bundles. Every concept slug (after `slug-map.yaml`) must be a plain file name: letters, digits, `-`, `_`, `.`, starting with a letter or digit, and no two may differ only in letter case (one file on Windows and macOS; map true duplicates to one slug to pool them). Otherwise `bundles` lists the bad slugs and where they came from and writes nothing (`survey` warns) |
 | `rule_status.py` | Recount rule status using expert evidence or current authoritative documents |
 | `skool_ingest_batches.py` | Cut a Skool brain into ingest batches (`--only-new` for refreshes) |
 
