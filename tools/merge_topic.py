@@ -3,8 +3,6 @@
 Usage:
   python -I tools/merge_topic.py --brain <brain> survey     # concept table to stdout
   python -I tools/merge_topic.py --brain <brain> bundles    # write <brain>/ingest/bundles/*.yaml
-  python -I tools/merge_topic.py --brain <brain> preview [--diff]  # show added/changed/removed bundles, save a plan
-  python -I tools/merge_topic.py --brain <brain> apply --plan ID   # write exactly the previewed plan
 
 Reads <brain>/ingest/staging/*.yaml (except examples-*.yaml) and the optional <brain>/ingest/slug-map.yaml
 ({old-slug: canonical-slug}). Every point and quote is tagged with its library item (from the raw file's
@@ -13,9 +11,7 @@ Listed expert opposition is flagged for review. Locked statuses and expert brain
 Reference brains count current authoritative documents and explicit opposition from those documents.
 Also writes _conflicts.yaml, _examples.yaml, _speaker_doubts.yaml, _findings.yaml, _tropes.yaml and _equipment.yaml pooled from all batches.
 Concept slugs must be plain file names (brainlib.slug_problem) that stay distinct on case-insensitive Windows and
-macOS (brainlib.name_key); `bundles` refuses to run while any is not.
-`bundles` replaces the previous set all-or-nothing: a failed or interrupted run leaves the last complete set in place,
-and overlapping runs take turns (brainlib.rebuild_dir).
+macOS (brainlib.name_key); `bundles` refuses to run while any is not, and `survey` warns.
 """
 import argparse
 import collections
@@ -26,13 +22,8 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import brainlib
-import bundle_plan
 import rule_evidence
 from reference_sources import ReferenceSources, enabled as reference_mode
-
-
-def staging_files(brain: pathlib.Path) -> list[pathlib.Path]:
-    return [f for f in sorted((brain / "ingest" / "staging").glob("*.yaml")) if not f.name.startswith("examples-")]
 
 
 def load(brain: pathlib.Path, local_raw: bool = False):
@@ -42,7 +33,9 @@ def load(brain: pathlib.Path, local_raw: bool = False):
     slug_map = brainlib.load_yaml(brain / "ingest" / "slug-map.yaml") or {}
     concepts: dict[str, dict] = {}
     extras = {"conflicts": [], "examples": [], "speaker_doubts": [], "findings": [], "tropes": [], "equipment": []}
-    for f in staging_files(brain):
+    for f in sorted((brain / "ingest" / "staging").glob("*.yaml")):
+        if f.name.startswith("examples-"):
+            continue
         data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
         batch = data.get("batch", f.stem)
         for key in extras:
@@ -97,42 +90,22 @@ def finish(b: dict, brain: pathlib.Path, settings: dict, references=None) -> dic
     return out
 
 
-def build(brain: pathlib.Path) -> tuple[dict, dict, dict]:
-    """Bundles and pooled extras, plus {final slug: origin} for checking names (invalid slugs are never finished)."""
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    brainlib.add_brain_arg(ap)
+    ap.add_argument("mode", nargs="?", choices=("survey", "bundles"), default="survey")
+    args = ap.parse_args()
+    brain = brainlib.brain_dir(args.brain)
+    mode = args.mode
     settings = brainlib.read_frontmatter(brain / "brain.md")
     references = ReferenceSources(brain, settings) if reference_mode(settings) else None
     concepts, extras = load(brain, local_raw=references is not None)
     origins = {slug: brainlib.slug_origin(slug, b["batches"], b["originals"]) for slug, b in concepts.items() if slug}
-    return {slug: finish(b, brain, settings, references) for slug, b in concepts.items()
-            if slug and not brainlib.slug_problem(slug)}, extras, origins
-
-
-def dump(data) -> bytes:
-    return yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=120).encode("utf-8")
-
-
-def render(brain: pathlib.Path) -> bundle_plan.Rendered:
-    """The exact files a rebuild writes: one bundle per valid slug, then the pooled _*.yaml files."""
-    bundles, extras, origins = build(brain)
-    files = {f"{slug}.yaml": dump(b) for slug, b in bundles.items()}
-    files.update({f"_{key}.yaml": dump(rows) for key, rows in extras.items()})
+    bundles = {slug: finish(b, brain, settings, references) for slug, b in concepts.items()
+               if slug and not brainlib.slug_problem(slug)}
     out = brain / "ingest" / "bundles"
-    return bundle_plan.Rendered(files, origins, f"wrote {len(bundles)} bundles to {out.relative_to(brainlib.workspace(brain))}")
-
-
-TOOL = bundle_plan.Tool("merge_topic.py", render, staging_files)
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
-    brainlib.add_brain_arg(ap)
-    ap.add_argument("mode", nargs="?", choices=("survey", *bundle_plan.MODES), default="survey")
-    bundle_plan.add_args(ap)
-    args = ap.parse_args()
-    brain = brainlib.brain_dir(args.brain)
-    if args.mode == "survey":
-        bundles, extras, origins = build(brain)
-        kept = [p.name for p in brainlib.carried_over(brain / "ingest" / "bundles")]
+    kept = [p.name for p in brainlib.carried_over(out)]
+    if mode == "survey":
         if report := brainlib.slug_report("merge_topic.py", origins, brainlib.SLUGS_WILL_REFUSE, kept):
             print(report, file=sys.stderr)
         print(f"{'slug':48} {'type':10} items experts pts qts status")
@@ -141,7 +114,18 @@ def main() -> None:
                   f"{len(b['quotes']):3} {b.get('status', '')}")
         print(f"\n{len(bundles)} concepts; " + ", ".join(f"{k}: {len(v)}" for k, v in extras.items()))
         return
-    bundle_plan.run(TOOL, ap, args, brain)
+    if report := brainlib.slug_report("merge_topic.py", origins, brainlib.SLUGS_REFUSED, kept):
+        raise SystemExit(report)
+    out.mkdir(parents=True, exist_ok=True)
+    for old in out.glob("*.yaml"):
+        old.unlink()
+    for slug, b in bundles.items():
+        brainlib.slug_file(out, slug).write_text(yaml.safe_dump(b, sort_keys=False, allow_unicode=True, width=120),
+                                                 encoding="utf-8", newline="\n")
+    for key, rows in extras.items():
+        (out / f"_{key}.yaml").write_text(yaml.safe_dump(rows, sort_keys=False, allow_unicode=True, width=120),
+                                          encoding="utf-8", newline="\n")
+    print(f"wrote {len(bundles)} bundles to {out.relative_to(brainlib.workspace(brain))}")
 
 
 if __name__ == "__main__":

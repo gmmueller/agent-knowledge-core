@@ -3,21 +3,16 @@
 Usage:
   python -I tools/merge_staging.py --brain <brain-folder> survey          # concept table to stdout
   python -I tools/merge_staging.py --brain <brain-folder> bundles         # write <brain>/ingest/bundles/<slug>.yaml
-  python -I tools/merge_staging.py --brain <brain-folder> preview [--diff]  # show added/changed/removed bundles, save a plan
-  python -I tools/merge_staging.py --brain <brain-folder> apply --plan ID   # write exactly the previewed plan
 
 Reads <brain>/ingest/staging/*.yaml and the optional <brain>/ingest/slug-map.yaml ({old-slug: canonical-slug}).
 A bundle holds every point, quote and voice line about one canonical concept, each tagged with the lesson id and
 presenter, plus the count of distinct lessons (rules: 1 lesson = bench, 2+ = active). Entries also carry `date` (the raw
 file's published/created date, when it has one) and the worker's `freshness` tag (evergreen | tool-version), if given.
 Concept slugs must be plain file names (brainlib.slug_problem) that stay distinct on case-insensitive Windows and
-macOS (brainlib.name_key); `bundles` refuses to run while any is not.
-`bundles` replaces the previous set all-or-nothing: a failed or interrupted run leaves the last complete set in place,
-and overlapping runs take turns (brainlib.rebuild_dir).
+macOS (brainlib.name_key); `bundles` refuses to run while any is not, and `survey` warns.
 """
 import argparse
 import collections
-import os
 import pathlib
 import re
 import sys
@@ -26,7 +21,6 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # python -I drops the script dir
 import brainlib
-import bundle_plan
 
 
 _dates: dict = {}
@@ -50,10 +44,6 @@ def lesson_of(raw: str, raw_to_lesson: dict) -> str:
     return raw_to_lesson.get(re.sub(r"\.md$", "", raw), raw)
 
 
-def staging_files(brain: pathlib.Path) -> list[pathlib.Path]:
-    return sorted((brain / "ingest" / "staging").glob("*.yaml"))
-
-
 def load(brain: pathlib.Path):
     slug_map = {}
     sm = brain / "ingest" / "slug-map.yaml"
@@ -66,7 +56,7 @@ def load(brain: pathlib.Path):
     presenters, concepts, voice, conflicts = {}, collections.defaultdict(lambda: {
         "types": collections.Counter(), "names": collections.Counter(), "aliases": set(), "summaries": [],
         "points": [], "quotes": [], "batches": set(), "orig_slugs": set()}), [], []
-    for f in staging_files(brain):
+    for f in sorted((brain / "ingest" / "staging").glob("*.yaml")):
         data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
         for l in data.get("lessons") or []:
             presenters[l["id"]] = l.get("presenter") or l.get("speakers") or "unknown"
@@ -109,49 +99,17 @@ def origins(concepts: dict) -> dict:
     return {slug: brainlib.slug_origin(slug, k["batches"], k["orig_slugs"]) for slug, k in concepts.items()}
 
 
-def dump(data) -> bytes:
-    """Platform line endings, as this tool has always written bundles."""
-    return yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=200).replace("\n", os.linesep).encode("utf-8")
-
-
-def render(brain: pathlib.Path) -> bundle_plan.Rendered:
-    """The exact files a rebuild writes: one bundle per concept, then _voice.yaml and _conflicts.yaml."""
-    concepts, voice, conflicts, presenters = load(brain)
-    files = {}
-    for slug, k in concepts.items():
-        lessons = sorted({p["lesson"] for p in k["points"] + k["quotes"]})
-        for it in k["points"] + k["quotes"]:
-            it["presenter"] = presenters.get(it["lesson"], "unknown")
-        files[f"{slug}.yaml"] = dump({
-            "slug": slug,
-            "type": k["types"].most_common(1)[0][0],
-            "names": [n for n, _ in k["names"].most_common()],
-            "aliases": sorted(k["aliases"]),
-            "lessons": lessons,
-            "status": ("active" if len(lessons) >= 2 else "bench") if k["types"].most_common(1)[0][0] == "rule" else None,
-            "summaries": k["summaries"],
-            "points": k["points"],
-            "quotes": k["quotes"],
-        })
-    files["_voice.yaml"] = dump(voice)
-    files["_conflicts.yaml"] = dump(conflicts)
-    return bundle_plan.Rendered(files, origins(concepts), f"wrote {len(concepts)} bundles, _voice.yaml ({len(voice)}), "
-                                                         f"_conflicts.yaml ({len(conflicts)})")
-
-
-TOOL = bundle_plan.Tool("merge_staging.py", render, staging_files)
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     brainlib.add_brain_arg(ap)
-    ap.add_argument("mode", choices=("survey", *bundle_plan.MODES))
-    bundle_plan.add_args(ap)
-    args = ap.parse_args()
-    brain = brainlib.brain_dir(args.brain)
-    if args.mode == "survey":
-        concepts, voice, conflicts, presenters = load(brain)
-        kept = [p.name for p in brainlib.carried_over(brain / "ingest" / "bundles")]
+    ap.add_argument("mode", choices=("survey", "bundles"))
+    a = ap.parse_args()
+    brain = brainlib.brain_dir(a.brain)
+    mode = a.mode
+    concepts, voice, conflicts, presenters = load(brain)
+    out = brain / "ingest" / "bundles"
+    kept = [p.name for p in brainlib.carried_over(out)]
+    if mode == "survey":
         if report := brainlib.slug_report("merge_staging.py", origins(concepts), brainlib.SLUGS_WILL_REFUSE, kept):
             print(report, file=sys.stderr)
         rows = []
@@ -165,7 +123,30 @@ def main() -> None:
             print(f"{r[1]:9} {r[0]:55} lessons={r[2]:3} pts={r[3]:3} q={r[4]:3} batches={r[5]} {('merged:' + r[6]) if r[6] else ''}")
         print(f"\n{len(rows)} concepts, {len(voice)} voice lines, {len(conflicts)} conflicts")
         return
-    bundle_plan.run(TOOL, ap, args, brain)
+    if report := brainlib.slug_report("merge_staging.py", origins(concepts), brainlib.SLUGS_REFUSED, kept):
+        raise SystemExit(report)
+    out.mkdir(parents=True, exist_ok=True)
+    for old in out.glob("*.yaml"):
+        old.unlink()
+    for slug, k in concepts.items():
+        lessons = sorted({p["lesson"] for p in k["points"] + k["quotes"]})
+        for it in k["points"] + k["quotes"]:
+            it["presenter"] = presenters.get(it["lesson"], "unknown")
+        bundle = {
+            "slug": slug,
+            "type": k["types"].most_common(1)[0][0],
+            "names": [n for n, _ in k["names"].most_common()],
+            "aliases": sorted(k["aliases"]),
+            "lessons": lessons,
+            "status": ("active" if len(lessons) >= 2 else "bench") if k["types"].most_common(1)[0][0] == "rule" else None,
+            "summaries": k["summaries"],
+            "points": k["points"],
+            "quotes": k["quotes"],
+        }
+        brainlib.slug_file(out, slug).write_text(yaml.safe_dump(bundle, sort_keys=False, allow_unicode=True, width=200), encoding="utf-8")
+    (out / "_voice.yaml").write_text(yaml.safe_dump(voice, sort_keys=False, allow_unicode=True, width=200), encoding="utf-8")
+    (out / "_conflicts.yaml").write_text(yaml.safe_dump(conflicts, sort_keys=False, allow_unicode=True, width=200), encoding="utf-8")
+    print(f"wrote {len(concepts)} bundles, _voice.yaml ({len(voice)}), _conflicts.yaml ({len(conflicts)})")
 
 
 if __name__ == "__main__":
