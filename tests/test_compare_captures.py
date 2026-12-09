@@ -543,6 +543,20 @@ class CompareCaptures(unittest.TestCase):
         self.assertTrue(details[0].startswith("quote line needs a separator dash"), details)
         self.assertTrue(details[1].startswith("raw link without a valid '@ <locator>'"), details)
 
+    def test_a_whole_document_citation_needs_review_without_stopping_the_comparison(self):
+        # "@ page text" passes check_wiki but names no block; it must not abort the other citations.
+        old = self.capture("whole-1.docx", ["First.", "Second."], slug="wh1")
+        new = self.capture("whole-2.docx", ["First.", "Second."], slug="wh2")
+        self.brain("whole", {"wiki/topics/whole.md": self.topic(
+            old, f"- A claim. ([[{old}]] @ page text)", f"- Another claim. ([[{old}]] @ ¶1)")})
+        code, data = self.compare(old, new)
+        self.assertEqual(len(data["citations"]), 2, data)
+        whole = [c for c in data["citations"] if c["at"] == "page text"]
+        self.assertEqual(len(whole), 1, data["citations"])
+        self.assertFalse(whole[0]["safe"])
+        self.assertEqual(whole[0]["reason"], "no block")
+        self.assertTrue(any(c["safe"] for c in data["citations"] if c["at"] != "page text"))
+
     def test_captures_from_two_parser_versions_of_the_same_document(self):
         # After the DOCX parser stopped repeating merged cells, paragraph numbers after a merged table shift.
         docx = importlib.import_module("docx")

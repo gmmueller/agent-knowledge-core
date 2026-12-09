@@ -228,7 +228,11 @@ def classify(brain, older, newer, pairs, cite, quote, speaker):
     errors = cite_errors(brain, older, at, quote, speaker)
     if errors:
         return dict(safe=False, reason="already fails", detail=errors[0])
-    i = [label for label, _ in older.blocks].index(at)
+    labels = [label for label, _ in older.blocks]
+    if at not in labels:  # e.g. "@ page text", which names the whole document rather than one block
+        return dict(safe=False, reason="no block",
+                    detail=f"'@ {at}' does not name one block of the older capture; compare the citation by hand")
+    i = labels.index(at)
     view = dict(older_passage=passage(older, i))
     if quote is None:
         anchor, what = older.blocks[i][1], "the cited paragraph's text"
