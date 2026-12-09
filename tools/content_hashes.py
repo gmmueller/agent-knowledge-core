@@ -20,7 +20,10 @@ class FileHashes(NamedTuple):
 
 
 def file_hashes(path):
-    data = path.read_bytes()
+    return data_hashes(path.read_bytes())
+
+
+def data_hashes(data):
     normalized = data.replace(b"\r\n", b"\n")
     # Old manifests may contain the digest of the original bytes, including a CRLF checkout.
     canonical = hashlib.sha256(normalized).hexdigest()

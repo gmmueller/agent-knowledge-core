@@ -456,7 +456,7 @@ class DocumentCapture(unittest.TestCase):
                     citations = [("¶1", "A paragraph of code text.")]
                     if not flagged:
                         path, _ = self.capture(src, citations)
-                        self.assertEqual(brainlib.read_frontmatter(path)["parser"], "local:python-docx")
+                        self.assertEqual(brainlib.read_frontmatter(path)["parser"], docs.DOCX_PARSER)
                         continue
                     path, rel = self.capture(src, [*citations, ("p. 1", None), ("p. 2", None)])
                     body = path.read_text(encoding="utf-8")
@@ -658,7 +658,7 @@ class DocumentCapture(unittest.TestCase):
             else:
                 os.environ["OPENAI_API_KEY"] = "offline-test"
             for src, parser, body in (
-                (docx_src, "local:python-docx", ""),
+                (docx_src, docs.DOCX_PARSER, ""),
                 (pptx_src, docs.PPTX_PARSER, "**[slide 1]** A slide of code text.\n"),
             ):
                 with self.subTest(missing=missing, suffix=src.suffix):

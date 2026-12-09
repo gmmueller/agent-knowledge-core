@@ -31,6 +31,10 @@ import raw_guard
 FORMATS = {".pdf": "pypdf", ".docx": "python-docx", ".pptx": "python-pptx", ".xlsx": "openpyxl",
            ".txt": "text", ".md": "text", ".html": "beautifulsoup4", ".htm": "beautifulsoup4"}
 PACKAGES = {"python-docx": "docx", "python-pptx": "pptx", "beautifulsoup4": "bs4", "pymupdf": "fitz"}
+DOCX_PARSER = "local:python-docx:3"
+# A repeat capture reuses a capture from an earlier DOCX parser when the text is unchanged.
+DOCX_EARLIER_PARSERS = ("local:python-docx:2", "local:python-docx")
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 PPTX_PARSER = "local:python-pptx:2"
 PDF_MIN_TEXT_CHARS = 20
 PDF_IMAGE_AREA_FRACTION = 0.6
@@ -78,6 +82,7 @@ class Adapter:
     key_env: str | None = None
     traced: bool = False
     fallback_key: str | None = None
+    earlier_keys: tuple[str, ...] = ()
 
     def matches(self, suffix, content):
         return (self.extensions is None or suffix in self.extensions) and (
@@ -127,14 +132,67 @@ def pdf_blocks(src, content):
     return CaptureResult(blocks, "local:pypdf+tesseract" if used_ocr else "local:pypdf")
 
 
-def docx_paragraphs(container):
-    for element in container.iter_inner_content():
-        if hasattr(element, "text"):
-            yield element.text
+def docx_paragraphs(document):
+    return docx_block_paragraphs(document.element.body)
+
+
+def docx_on(element):
+    return element is not None and element.get(f"{W}val", "true").lower() not in ("0", "false", "off")
+
+
+def docx_children(element, tags):
+    # Content controls and custom XML can wrap blocks, rows, cells and runs; python-docx skips them.
+    # A control showing its placeholder prompt holds no document text.
+    for child in element.iterchildren():
+        if child.tag in tags:
+            yield child
+        elif child.tag == f"{W}sdt":
+            content = child.find(f"{W}sdtContent")
+            if content is not None and not docx_on(child.find(f"{W}sdtPr/{W}showingPlcHdr")):
+                yield from docx_children(content, tags)
+        elif child.tag == f"{W}customXml":
+            yield from docx_children(child, tags)
+
+
+def docx_block_paragraphs(container):
+    # Paragraphs and tables of a body, cell or content control in document order. Accepting a deleted
+    # paragraph mark joins that paragraph's text to the next paragraph.
+    joined = None
+    for element in docx_children(container, {f"{W}p", f"{W}tbl"}):
+        if element.tag == f"{W}tbl":
+            if joined is not None:
+                yield joined
+                joined = None
+            yield from docx_table_paragraphs(element)
+            continue
+        text = (joined or "") + docx_run_text(element)
+        mark = element.find(f"{W}pPr/{W}rPr")
+        if mark is not None and (mark.find(f"{W}del") is not None or mark.find(f"{W}moveFrom") is not None):
+            joined = text
         else:
-            for row in element.rows:
-                for cell in row.cells:
-                    yield from docx_paragraphs(cell)
+            joined = None
+            yield text
+    if joined is not None:
+        yield joined
+
+
+def docx_run_text(element):
+    # Tracked insertions and moved-to text count; deletions (w:del, w:moveFrom) are left out.
+    return "".join(child.text if child.tag == f"{W}r" else docx_run_text(child)
+                   for child in docx_children(element, {f"{W}r", f"{W}hyperlink", f"{W}ins", f"{W}moveTo"}))
+
+
+def docx_table_paragraphs(table):
+    # Walk each w:tc once: python-docx's row.cells repeats a merged cell for every grid column and row it spans.
+    # A merged cell's text sits in its first cell, so it reads at its top-left position. A continuation cell
+    # adds only its own text, which is normally empty. Cells with equal text stay separate paragraphs.
+    # Rows and cells deleted with tracked changes are left out.
+    for row in docx_children(table, {f"{W}tr"}):
+        if row.find(f"{W}trPr/{W}del") is not None:
+            continue
+        for cell in docx_children(row, {f"{W}tc"}):
+            if cell.find(f"{W}tcPr/{W}cellDel") is None:
+                yield from docx_block_paragraphs(cell)
 
 
 def category_labels(plot):
@@ -236,7 +294,7 @@ def docx_needs_model(document):
 
 def docx_blocks(src, content, *, with_model=None):
     document = dependency("python-docx").Document(io.BytesIO(content))
-    quick = paragraph_blocks(docx_paragraphs(document), "local:python-docx")
+    quick = paragraph_blocks(docx_paragraphs(document), DOCX_PARSER)
     return with_model(quick, None) if with_model and docx_needs_model(document) else quick
 
 
@@ -310,7 +368,7 @@ def builtin_adapters(workspace):
     return [
         *pdf_model_adapters(workspace, pdf_key),
         Adapter("pypdf", 1, (".pdf",), pdf_key, pdf_blocks),
-        Adapter("python-docx", 1, (".docx",), "local:python-docx", docx_blocks),
+        Adapter("python-docx", 3, (".docx",), DOCX_PARSER, docx_blocks, earlier_keys=DOCX_EARLIER_PARSERS),
         Adapter("python-pptx", 2, (".pptx",), PPTX_PARSER, pptx_blocks),
         Adapter("openpyxl", 1, (".xlsx",), "local:openpyxl", xlsx_blocks),
         Adapter("beautifulsoup4", 1, (".html", ".htm"), "local:beautifulsoup4", html_blocks),
@@ -737,8 +795,8 @@ def pdf_model_adapters(workspace, pdf_key):
         Adapter("PDF model pass", 1, (".pdf",), f"{pdf_key}+pdf-model:1:{model_hash}",
                 read_pdf, key_env="OPENAI_API_KEY"),
         *(Adapter("Office model pass", 1, (suffix,), f"{key}+office-model:1:{model_hash}",
-                  read_office, key_env="OPENAI_API_KEY", fallback_key=key)
-          for suffix, key in ((".docx", "local:python-docx"), (".pptx", PPTX_PARSER))),
+                  read_office, key_env="OPENAI_API_KEY", fallback_key=key, earlier_keys=earlier)
+          for suffix, key, earlier in ((".docx", DOCX_PARSER, DOCX_EARLIER_PARSERS), (".pptx", PPTX_PARSER, ()))),
     ]
 
 
@@ -888,30 +946,114 @@ def matching_adapter(src, content, adapters):
     raise ValueError(f"no capture adapter matches {src.name}")
 
 
-def write_adapter_raw(path, front, body):
-    # The shared frontmatter renderer turns integers into strings and can't write item mappings.
-    with brainlib.file_lock(path):
-        if path.exists():
-            raise FileExistsError(f"refusing to overwrite raw file: {path.relative_to(lr.ROOT)}")
-        front = {**front, "captured": dt.date.today().isoformat()}
-        metadata = yaml.safe_dump(front, allow_unicode=True, sort_keys=False)
-        brainlib.atomic_write(path, f"---\n{metadata}---\n\n{body}")
-        raw_guard.record_capture(path)
+def capture_date():
+    return dt.date.today().isoformat()
 
 
-def reuse_capture(publisher, raw, target, source_hash, identity):
+def render_capture(front, body, captured, metadata):
+    front = {**front, "captured": captured}
+    if metadata:
+        # The shared frontmatter renderer turns integers into strings and can't write item mappings.
+        return f"---\n{yaml.safe_dump(front, allow_unicode=True, sort_keys=False)}---\n\n{body}"
+    return lr.render_front(front) + body
+
+
+def matches_reading(target, front, body, metadata):
+    # True when the file is exactly what this run would write, apart from the date it was captured.
+    try:
+        text = target.read_text(encoding="utf-8")
+        captured = brainlib.split_frontmatter(text)[0]
+    except (UnicodeDecodeError, yaml.YAMLError):
+        return False
+    captured = str(captured.get("captured")) if isinstance(captured, dict) else ""
+    return (re.fullmatch(r"\d{4}-\d{2}-\d{2}", captured) is not None
+            and text == render_capture(front, body, captured, metadata))
+
+
+def log_fetch(publisher, rel, parser):
+    # One line per capture, so finishing an interrupted capture adds the line only if it is missing.
+    log = lr.pub_dir(publisher) / "crawl-log.md"
+    with brainlib.file_lock(log):
+        if log.exists() and f" fetched: {rel} (" in log.read_text(encoding="utf-8"):
+            return
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(f"- {dt.datetime.now().isoformat(timespec='seconds')} fetched: {rel} ({parser})\n")
+
+
+def complete_capture(publisher, target, front):
+    # The catalogue entry and crawl log line follow the capture and its hash. Both steps can repeat safely.
+    lr.merge_catalogue(publisher, [dict(id=front["source_id"], kind="doc", title=front["title"],
+                                        published=front.get("published"))])
+    log_fetch(publisher, target.relative_to(lr.ROOT).as_posix(), front["parser"])
+
+
+def store_capture(publisher, raw, target, front, body, metadata, source_hash, identity):
+    # The only writer. It holds the capture's lock from the check to the crawl log line, so a run that finds the
+    # capture unrecorded waits here, then reuses the finished capture. Returns False when a capture was there.
+    with brainlib.file_lock(target):
+        if reuse_capture(publisher, raw, target, source_hash, identity, (front, body, metadata)):
+            return False
+        text = render_capture(front, body, capture_date(), metadata)
+        name = target.relative_to(raw).as_posix()
+        recorded = (raw_guard.hashes.load(raw_guard.manifest(raw)) or {}).get(name)
+        if recorded is not None and not raw_guard.hashes.matches(raw_guard.hashes.data_hashes(text.encode("utf-8")),
+                                                                 recorded):
+            # Writing here would leave a hash that doesn't match the file.
+            raise ValueError(f"recorded capture is missing: {target}. Restore it instead of capturing again.")
+        # Holding the lock means no run is writing this capture, so a staging file is left from a stopped run.
+        for stale in target.parent.glob(f".{target.name}.*.tmp"):
+            stale.unlink(missing_ok=True)
+        brainlib.atomic_write(target, text)
+        raw_guard.record_capture(target)
+        complete_capture(publisher, target, front)
+    return True
+
+
+def reuse_earlier_capture(publisher, raw, target, parser, source_hash, identity, body):
+    # An earlier parser's capture stands in for the new reading only when it is that parser's recorded, unedited
+    # capture of the same input and every locator and its text match. Otherwise the new reading gets its own
+    # capture and the earlier one stays as it is, so citations to it keep resolving.
+    if not target.is_file():
+        return False
+    rel = target.relative_to(lr.ROOT).as_posix()
+    recorded = (raw_guard.hashes.load(raw_guard.manifest(raw)) or {}).get(target.relative_to(raw).as_posix())
+    if not raw_guard.hashes.matches(raw_guard.hashes.file_hashes(target), recorded):
+        print(f"warning: {rel}: earlier capture has no matching recorded hash; writing a new capture", file=sys.stderr)
+        return False
+    front, rest = brainlib.split_frontmatter(target.read_text(encoding="utf-8"))
+    if (front.get("parser") != parser or front.get("source_sha256") != source_hash
+            or front.get("source_id") != identity or rest.removeprefix("\n") != body):
+        return False
+    complete_capture(publisher, target, front)
+    print(f"already captured {rel} (same text and locators as {parser})")
+    return True
+
+
+def reuse_capture(publisher, raw, target, source_hash, identity, expected=None):
+    # expected is (front, body, metadata) once this run has its own reading, or None before it reads the input.
+    # A capture appears whole, by rename, and store_capture holds its lock until the hash is recorded. An
+    # unrecorded capture is therefore either being written or was left by a stopped run, and store_capture
+    # settles which under the lock. Finishing a recorded capture repeats safely, so this check needs no lock.
     if not target.exists():
         return False
-    recorded = raw_guard.hashes.load(raw_guard.manifest(raw)) or {}
-    expected = recorded.get(target.relative_to(raw).as_posix())
-    if not raw_guard.hashes.matches(raw_guard.hashes.file_hashes(target), expected):
+    recorded = (raw_guard.hashes.load(raw_guard.manifest(raw)) or {}).get(target.relative_to(raw).as_posix())
+    finished = ""
+    if recorded is None:
+        # A run that stopped before recording the hash leaves its capture behind. Finish it only if it is exactly
+        # what this run would write; decide once this run has read the input.
+        if expected is None:
+            return False
+        if not matches_reading(target, *expected):
+            raise ValueError(f"existing capture has no recorded hash and differs from this reading: {target}")
+        raw_guard.record_capture(target)
+        finished = " (finished an interrupted capture)"
+    elif not raw_guard.hashes.matches(raw_guard.hashes.file_hashes(target), recorded):
         raise ValueError(f"existing capture has no matching recorded hash: {target}")
     front = brainlib.read_frontmatter(target)
     if front.get("source_sha256") != source_hash or front.get("source_id") != identity:
         raise FileExistsError(f"source identity or hash differs from existing capture: {target}")
-    lr.merge_catalogue(publisher, [dict(id=identity, kind="doc", title=front["title"],
-                                        published=front.get("published"))])
-    print(f"already captured {target.relative_to(lr.ROOT).as_posix()}")
+    complete_capture(publisher, target, front)
+    print(f"already captured {target.relative_to(lr.ROOT).as_posix()}{finished}")
     return True
 
 
@@ -985,6 +1127,12 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
     entries.extend((label, " (model reading)", text) for label, text in supplemental)
     body = "\n".join(f"**[{label}]**{marker} {lr.clean_field(text.replace(chr(0), '�'))}\n"
                      for label, marker, text in entries)
+    # A capture already at target, such as one an interrupted run left, is finished or refused below.
+    if parser == (adapter.fallback_key or adapter.parser_key) and not parsed.incomplete and not target.exists():
+        for key in adapter.earlier_keys:
+            earlier = target.with_name(f"{capture_key}-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}.md")
+            if reuse_earlier_capture(publisher, raw, earlier, key, source_hash, identity, body):
+                return earlier
     office_warning = suffix in (".docx", ".pptx") and (warned or parsed.warnings)
     if not office_warning and not any(text.strip() for _, _, text in entries):
         print(f"warning: {src.name}: captured no text", file=sys.stderr)
@@ -994,14 +1142,9 @@ def capture(publisher, src, *, config=None, slug=None, published=None, adapters=
         target = target.with_name(f"{target.stem}-partial-{partial_hash}.md")
         if reuse_capture(publisher, raw, target, source_hash, identity):
             return target
-    if adapter.record_metadata:
-        write_adapter_raw(target, front, body)
-    else:
-        lr.write_raw(target, front, body)
-    lr.merge_catalogue(publisher, [dict(id=identity, kind="doc", title=src.stem, published=published)])
+    if not store_capture(publisher, raw, target, front, body, adapter.record_metadata, source_hash, identity):
+        return target
     rel = target.relative_to(lr.ROOT)
-    with (lr.pub_dir(publisher) / "crawl-log.md").open("a", encoding="utf-8") as log:
-        log.write(f"- {dt.datetime.now().isoformat(timespec='seconds')} fetched: {rel.as_posix()} ({parser})\n")
     usage = parsed.usage.values()
     calls = sum(totals["calls"] for totals in usage)
     summary = f"{len(entries)} blocks, {parser}"
