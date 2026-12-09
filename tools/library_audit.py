@@ -2003,6 +2003,8 @@ class Planner:
         return keys
 
     def requote(self, row, brain, file, pages, after=()):
+        # requote.py registers its writes only in an open pass: a re-anchoring on its own needs one begun too
+        after = [*after, *self.begin(brain, [row["id"]])]
         key = self.add(("requote", brain, file), "requote", "", [row["id"]], brains=[brain], after=after,
                        pages=list(pages))
         if self.protected(brain):  # close the edit pass after the quotes are re-anchored

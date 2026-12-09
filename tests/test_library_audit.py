@@ -1846,6 +1846,20 @@ class LibraryAudit(unittest.TestCase):
                       "pages inside wiki/)", edit["details"])
         self.assertTrue(all(" wiki/" in c for c in edit["commands"]), edit["commands"])
 
+    def test_a_re_anchoring_on_its_own_begins_an_edit_pass(self):
+        # topic-b's only repair is re-anchoring on an edited book capture (same path once captured again):
+        # requote.py registers its writes only in an open pass, so the checklist begins one first.
+        subprocess.run([sys.executable, "-X", "utf8", "-I", str(REPO / "tools" / "wiki_edits.py"), "--brain",
+                        str(self.root / "topic-b"), "record", "--init"], check=True, capture_output=True)
+        with open(self.root / HANDBOOK, "a", encoding="utf-8") as handle:
+            handle.write("**[p. 2]** Added by hand.\n")
+        _, report = self.run_audit()
+        self.assertFalse([s for s in report["checklist"] if s["kind"] == "edit"])
+        begin = self.step(report, "begin", do="topic-b")
+        requote = self.step(report, "requote", do="library/bravo/raw/book/handbook.md")
+        self.assertIn(begin["id"], requote["after"])
+        self.assertIn(requote["id"], self.step(report, "close", do="topic-b")["after"])
+
     def test_checklist_with_an_edit_pass_already_open(self):
         self.build_attention_example(protect_b=True)
         subprocess.run([sys.executable, "-X", "utf8", "-I", str(REPO / "tools" / "wiki_edits.py"), "--brain",
