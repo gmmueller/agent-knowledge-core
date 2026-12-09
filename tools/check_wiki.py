@@ -139,6 +139,13 @@ def raw_index(brain: pathlib.Path, rel: str) -> dict | None:
     if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
         _raw_cache[key] = None
         return None
+    idx = index_raw_file(path)
+    _raw_cache[key] = idx
+    return idx
+
+
+def index_raw_file(path: pathlib.Path) -> dict:
+    """Blocks of one raw file as citations see them: normalised text, model readings left out."""
     text = path.read_text(encoding="utf-8")
     fm = frontmatter(path)
     speakers = fm.get("speakers") or []
@@ -181,7 +188,6 @@ def raw_index(brain: pathlib.Path, rel: str) -> dict | None:
            "speakers": speakers, "page_text": norm(" ".join(page_text)), "all": norm(body),
            "end": end, "document": fm.get("method") == "document",
            "anchors": thread_anchors(body) if fm.get("method") == "skool-api" else {}}
-    _raw_cache[key] = idx
     return idx
 
 
@@ -434,6 +440,37 @@ def navigation_only(prose):
         r"(?:(?:for [\w -]+ )?see )?(?:[\s,.;]|\band\b|\bor\b)*", without_links, re.I)
 
 
+def line_citations(line: str, card: bool = False) -> tuple[str, list]:
+    """Parse one page line as check_page reads it.
+
+    Returns the line with code spans blanked (same positions) and, in line order, a format problem (str) or a
+    raw citation (match, quote or None, speaker or None). The match spans the citation within the line, and its
+    groups are the raw path and locator.
+    """
+    # Blank out code spans (citation examples) for link scanning but keep positions, so quotes stay verbatim.
+    scan = INLINE_CODE.sub(lambda m: " " * len(m[0]), line)
+    links = list(RAW_LINK.finditer(scan))
+    prefix = line[:links[0].start()].rstrip().removesuffix("(").rstrip() if links else line
+    q = QUOTE_LINE.fullmatch(prefix) if links else None
+    found = []
+    if not q and ((line.lstrip().startswith(">") and QUOTE_MARKER.match(line))
+                  or (links and QUOTE_BULLET.fullmatch(prefix))):
+        found.append("quote line needs a separator dash and a parsable citation")
+    end = 0
+    for i, link in enumerate(links):
+        cite = CITE.match(scan, link.start())
+        if not cite:
+            found.append(f"raw link without a valid '@ <locator>': {scan[link.start():link.start() + 70]}")
+            continue
+        quote = q if i == 0 else None
+        if not quote and card and not QUOTE_MARKER.match(line):
+            inline = line[end:link.start()].rsplit("|", 1)[-1].rstrip().removesuffix("(").rstrip()
+            quote = INLINE_QUOTE.search(inline)
+        found.append((cite, quote.group(1) if quote else None, (quote.group(2) or "").strip() if quote else None))
+        end = cite.end()
+    return scan, found
+
+
 def check_page(brain: pathlib.Path, path: pathlib.Path, errors: list) -> None:
     if path.resolve().is_relative_to((brain / "notes").resolve()):
         return
@@ -490,31 +527,17 @@ def check_page(brain: pathlib.Path, path: pathlib.Path, errors: list) -> None:
             elif not TABLE_DIVIDER.fullmatch(stripped):
                 rule_row = True
         quotes_before_line = n_quotes
-        # Blank out code spans (citation examples) for link scanning but keep positions, so quotes stay verbatim.
-        scan = INLINE_CODE.sub(lambda m: " " * len(m[0]), line)
         location = f"{where}:{ln}"
+        scan, found = line_citations(line, card)
         check_links(brain, path, scan, location, errors, targets)
-        links = list(RAW_LINK.finditer(scan))
-        prefix = line[:links[0].start()].rstrip().removesuffix("(").rstrip() if links else line
-        q = QUOTE_LINE.fullmatch(prefix) if links else None
-        if not q and ((line.lstrip().startswith(">") and QUOTE_MARKER.match(line))
-                      or (links and QUOTE_BULLET.fullmatch(prefix))):
-            errors.append(f"{location}: quote line needs a separator dash and a parsable citation")
-        end = 0
-        for i, link in enumerate(links):
-            cite = CITE.match(scan, link.start())
-            if not cite:
-                errors.append(f"{location}: raw link without a valid '@ <locator>': {scan[link.start():link.start() + 70]}")
+        for item in found:
+            if isinstance(item, str):
+                errors.append(f"{location}: {item}")
                 continue
-            quote = q if i == 0 else None
-            if not quote and card and not QUOTE_MARKER.match(line):
-                inline = line[end:link.start()].rsplit("|", 1)[-1].rstrip().removesuffix("(").rstrip()
-                quote = INLINE_QUOTE.search(inline)
-            speaker = (quote.group(2) or "").strip() if quote else None
-            if quote:
+            cite, quote, speaker = item
+            if quote is not None:
                 n_quotes += 1
-            check_cite(brain, *cite.groups(), quote.group(1) if quote else None, location, errors, speaker)
-            end = cite.end()
+            check_cite(brain, *cite.groups(), quote, location, errors, speaker)
         if rule_row and n_quotes == quotes_before_line:
             errors.append(f"{location}: rule without an exact quote")
     if card or fm.get("type") in TYPES:

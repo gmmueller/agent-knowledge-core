@@ -21,6 +21,7 @@ import shutil
 import stat
 import tempfile
 import unicodedata
+import uuid
 
 import yaml
 
@@ -110,6 +111,40 @@ def file_lock(path: pathlib.Path):
     return FileLock(str(path) + ".lock", timeout=60)
 
 
+_NEW_FILE_MODE = None
+
+
+def new_file_mode(directory: pathlib.Path) -> int:
+    """Permissions a newly created file gets under the process umask (read once from a probe file).
+
+    Probing avoids os.umask(), which briefly changes a process-wide setting that other threads rely on.
+    """
+    global _NEW_FILE_MODE
+    if _NEW_FILE_MODE is None:
+        probe = directory / f".mode-probe.{os.getpid()}.{uuid.uuid4().hex}.tmp"  # O_EXCL: never an existing file
+        descriptor = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        try:
+            _NEW_FILE_MODE = stat.S_IMODE(os.fstat(descriptor).st_mode)
+        finally:
+            os.close(descriptor)
+            probe.unlink(missing_ok=True)
+    return _NEW_FILE_MODE
+
+
+def match_permissions(temporary: pathlib.Path, target: pathlib.Path) -> None:
+    """Give a staged file the permissions of the file it replaces, or those of a new file.
+
+    Temporary files are created private (0600); without this, publishing one would change the page's mode.
+    """
+    if os.name == "nt":
+        return  # Windows only tracks a read-only flag, which a new temporary file does not have
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        mode = new_file_mode(target.parent)
+    os.chmod(temporary, mode)
+
+
 @contextmanager
 def staged_text(path: pathlib.Path, text: str):
     """Prepare a sibling file for atomic publication, then clean up on failure."""
@@ -120,6 +155,7 @@ def staged_text(path: pathlib.Path, text: str):
                                          prefix=f".{path.name}.", suffix=".tmp", delete=False) as stream:
             temporary = pathlib.Path(stream.name)
             stream.write(text)
+        match_permissions(temporary, path)
         yield temporary
     finally:
         if temporary is not None:
