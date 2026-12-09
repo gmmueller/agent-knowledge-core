@@ -1846,6 +1846,21 @@ class LibraryAudit(unittest.TestCase):
                       "pages inside wiki/)", edit["details"])
         self.assertTrue(all(" wiki/" in c for c in edit["commands"]), edit["commands"])
 
+    def test_a_superseding_capture_is_found_in_the_cited_captures_folder(self):
+        # Same file name in raw/web/ and raw/pod/, each recaptured: the web citation's replacement is the web one.
+        pod = self.ws.capture("acme", "pod", "pod-alpha", "Pod Alpha", name="00000000-alpha.md")
+        self.ws.capture("acme", "pod", "pod-alpha", "Pod Alpha", name="00000000-alpha-recapture-20260101.md",
+                        supersedes=pod.name)
+        web = self.ws.capture("acme", "web", "web-alpha", "Alpha", name="00000000-alpha-recapture-20260102.md",
+                              supersedes="00000000-alpha.md")
+        _, report = self.run_audit()
+        superseded = [f for f in report["findings"] if f["code"] == "reference-superseded"]
+        self.assertTrue(superseded)
+        for finding in superseded:
+            self.assertIn(f"superseded by raw/web/{web.name}", finding["message"])
+        targets = {c["to"] for s in report["checklist"] if s["kind"] == "edit" for c in s["changes"]}
+        self.assertEqual(targets, {f"library/acme/raw/web/{web.name}"})
+
     def test_a_re_anchoring_on_its_own_begins_an_edit_pass(self):
         # topic-b's only repair is re-anchoring on an edited book capture (same path once captured again):
         # requote.py registers its writes only in an open pass, so the checklist begins one first.

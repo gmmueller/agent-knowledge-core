@@ -1633,7 +1633,10 @@ class Audit:
             if capture.item:
                 used.setdefault(f"{publisher}/{capture.item}", locations)
             if capture.superseded:
-                newer = [c.rel for c in pub.captures.values() if c.front.get("supersedes") == rel.rsplit("/", 1)[-1]]
+                # `supersedes` names a file in the capture's own folder (as load_raw reads it): match both
+                folder, _, name = rel.rpartition("/")
+                newer = [c.rel for c in pub.captures.values() if c.front.get("supersedes") == name
+                         and c.rel.rpartition("/")[0] == folder]
                 self.add("warning", "reference-superseded",
                          f"cited capture is superseded by raw/{newer[0] if newer else '?'} (re-anchor with requote.py)",
                          key=("superseded", target), item=capture.item, **where)
