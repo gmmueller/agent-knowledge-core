@@ -1038,6 +1038,31 @@ class LibraryAudit(unittest.TestCase):
         self.assertEqual(self.brain(report, "topic-a")["lost"], 1)
         self.finding(report, "item-not-captured", item="acme/yt-abcdefghijl")
 
+    def test_a_lost_video_is_rebuilt_from_its_retained_speaker_pass_files(self):
+        # library_yt.py fetch skips an item whose staging lines exist: rebuild from them instead of fetching.
+        self.ws.append_catalogue("acme", "yt-abcdefghijk\tvideo\tPanel\t2024-05-12\t600\t\t"
+                                 "https://www.youtube.com/watch?v=abcdefghijk\tacme-yt\t")
+        self.ws.select("topic-a", "acme/yt-abcdefghijk", "A")
+        raw = self.ws.library / "acme" / "raw" / "yt" / "20240512-abcdefghijk-panel.md"
+        lr.write_raw(raw, {"source_id": "yt-abcdefghijk", "publisher": "acme", "title": "Panel"}, "**[0:00]** Hi.\n")
+        raw.unlink()
+        staging = self.ws.library / "acme" / "staging"
+        write(staging / "yt-abcdefghijk.lines.json", '{"item": "yt-abcdefghijk"}')
+        _, report = self.run_audit()
+        self.finding(report, "capture-deleted")
+        ws = self.root.as_posix()
+        step = self.step(report, "capture", do="acme/yt-abcdefghijk")
+        self.assertIn("from its retained speaker-pass files", step["do"])
+        self.assertEqual(step["commands"], [f"python -X utf8 -I tools/diarize.py --workspace {ws} acme yt-abcdefghijk",
+                                            f"python -X utf8 -I tools/finalize_raw.py --workspace {ws} acme yt-abcdefghijk"])
+        self.assertFalse([c for c in self.commands_of(report) if "library_yt.py" in c])
+        write(staging / "yt-abcdefghijk.diar.json", "{}")
+        write(staging / "yt-abcdefghijk.names.yaml", "speakers: {}\n")
+        _, report = self.run_audit()
+        step = self.step(report, "capture", do="acme/yt-abcdefghijk")
+        self.assertEqual(step["commands"], [f"python -X utf8 -I tools/finalize_raw.py --workspace {ws} acme yt-abcdefghijk"])
+        self.assert_commands_are_real(report)
+
     def test_valid_older_capture_is_kept_apart_from_a_missing_recapture(self):
         newer = self.ws.capture("acme", "web", "web-alpha", "Alpha", name="00000000-alpha-recapture-20260102.md",
                                 supersedes="00000000-alpha.md")
@@ -1860,6 +1885,13 @@ class LibraryAudit(unittest.TestCase):
             self.assertIn(f"superseded by raw/web/{web.name}", finding["message"])
         targets = {c["to"] for s in report["checklist"] if s["kind"] == "edit" for c in s["changes"]}
         self.assertEqual(targets, {f"library/acme/raw/web/{web.name}"})
+
+    def test_commands_quote_workspace_values_that_look_like_placeholders(self):
+        # A publisher folder (or catalogue title) is workspace data: it is quoted even when it looks like <this>.
+        line = audit.command("web_to_raw", "fetch", "<x;touch PWN;\\>", "--items", "web-a")
+        self.assertEqual(shlex.split(line)[6], "<x;touch PWN;\\>")
+        self.assertIn("'<x;touch PWN;\\>'", line)
+        self.assertTrue(audit.command("wiki_edits", "--from", audit.DRAFT).endswith(" --from <draft.md>"))
 
     def test_a_re_anchoring_on_its_own_begins_an_edit_pass(self):
         # topic-b's only repair is re-anchoring on an edited book capture (same path once captured again):

@@ -1849,12 +1849,20 @@ def waited_for(steps, kept):
     return found
 
 
+class Placeholder(str):
+    """A `<value>` only the user knows, shown as is. Every other argument is quoted, whatever it looks like:
+    publisher names, titles and paths come from the workspace."""
+
+
+DRAFT, WHY = Placeholder("<draft.md>"), Placeholder("<why>")
+
+
 def command(tool, *args):
-    """A command line to run from the repository root. <placeholders> (one word each) mark values only the user
-    knows; replace them before running."""
+    """A command line to run from the repository root. Placeholder arguments (one word each) mark values only
+    the user knows; replace them before running."""
     # Paths use forward slashes, which work in PowerShell on Windows and in bash on macOS/Linux.
-    args = [arg.as_posix() if isinstance(arg, pathlib.PurePath) else str(arg) for arg in args]
-    shown = [arg if arg.startswith("<") and arg.endswith(">") else shlex.quote(arg) for arg in args]
+    shown = [arg if isinstance(arg, Placeholder) else
+             shlex.quote(arg.as_posix() if isinstance(arg, pathlib.PurePath) else str(arg)) for arg in args]
     return " ".join(["python -X utf8 -I", f"tools/{tool}.py", *shown])
 
 
@@ -2034,6 +2042,19 @@ class Planner:
                               [row["id"]], brains=brains)]
             keys += after
         again = "" if first else " again"
+        # The speaker pass keeps staging/<item>.*; library_yt.py fetch skips an item whose staging lines exist.
+        staged = {suffix for suffix in ("lines.json", "diar.json", "names.yaml") if pub and prefix == "yt"
+                  and self.audit.probe(pub.folder / "staging" / f"{item}.{suffix}")[0] == "file"}
+        if "lines.json" in staged:  # rebuild from them: the fetch would only report "output exists"
+            do = (f"Rebuild {publisher}/{item}{again} from its retained speaker-pass files in "
+                  f"library/{publisher}/staging/ (library_yt.py fetch skips an item that has them)"
+                  + ("" if "names.yaml" in staged else ": cluster the voices if needed, have a naming agent name "
+                     "them (brief: tools/speaker_naming.md), then write the raw file"))
+            cmds = ([] if "diar.json" in staged else [command("diarize", "--workspace", self.ws, publisher, item)]) \
+                + [command("finalize_raw", "--workspace", self.ws, publisher, item)]
+            keys.append(self.add(("capture", publisher, item), "capture", do, [row["id"]], brains=brains, after=after,
+                                 commands=cmds, waits=not first, work=first))
+            return keys, False
         if prefix == "yt":
             do, cmd = f"Fetch {publisher}/{item}{again}", command("library_yt", "--workspace", self.ws, "fetch",
                                                                  publisher, "--items", item)
@@ -2044,13 +2065,14 @@ class Planner:
                           *(["--transcript"] if prefix == "pod" else []), *(["--recapture"] if replacing else []))
         elif prefix == "book":
             do = f"Capture {publisher}/{item}{again} from its PDF"
-            cmd = command("book_to_raw", "--workspace", self.ws, publisher, "<book.pdf>", "--slug", rest,
-                          "--title", catalogue.get("title") or "<title>", "--author", "<author>",
-                          "--published", catalogue.get("published") or "<YYYY>",
+            cmd = command("book_to_raw", "--workspace", self.ws, publisher, Placeholder("<book.pdf>"),
+                          "--slug", rest, "--title", catalogue.get("title") or Placeholder("<title>"),
+                          "--author", Placeholder("<author>"),
+                          "--published", catalogue.get("published") or Placeholder("<YYYY>"),
                           *(["--url", catalogue["url"]] if catalogue.get("url") else []))
         elif prefix == "doc":
             do = f"Capture {publisher}/{item}{again} from the original document (with its --slug, if it had one)"
-            cmd = command("doc_to_raw", "--workspace", self.ws, publisher, "<original-document>")
+            cmd = command("doc_to_raw", "--workspace", self.ws, publisher, Placeholder("<original-document>"))
         else:
             keys.append(self.decide(row, ("capture-tool", publisher, item),
                                     f"Capture {publisher}/{item}{again} with the tool that captured it before: "
@@ -2426,9 +2448,9 @@ class Planner:
                 owned = self.owner_edited(brain)
                 proposed = [page for page in pages if page in owned or brain in self.unknown_owned]
                 step["commands"] = [
-                    command("wiki_edits", "--brain", self.brain_path(brain), "propose", page, "--from", "<draft.md>",
-                            "--why", "<why>") if page in proposed else
-                    command("wiki_edits", "--brain", self.brain_path(brain), "write", page, "--from", "<draft.md>")
+                    command("wiki_edits", "--brain", self.brain_path(brain), "propose", page, "--from", DRAFT,
+                            "--why", WHY) if page in proposed else
+                    command("wiki_edits", "--brain", self.brain_path(brain), "write", page, "--from", DRAFT)
                     for page in pages]
                 if proposed:
                     reason = (f"its protected pages could not be read ({self.unknown_owned[brain]})"
@@ -2448,7 +2470,7 @@ class Planner:
                 proposed = [page for page in step["data"]["pages"] if page.startswith("wiki/")
                             and (page in owned or brain in self.unknown_owned)]
                 step["commands"] += [command("wiki_edits", "--brain", self.brain_path(brain), "propose", page,
-                                             "--from", "<draft.md>", "--why", "<why>") for page in proposed]
+                                             "--from", DRAFT, "--why", WHY) for page in proposed]
                 step["details"] += [f"{page}: requote.py --apply skips it (its owner edited it): draft its re-anchored "
                                     "quotes and propose them; the owner reviews them (wiki_edits.py review, then "
                                     "approve or reject)" for page in proposed]
