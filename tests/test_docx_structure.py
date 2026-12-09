@@ -300,8 +300,8 @@ class DocxCaptureCase(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             path = docs.capture("standards", src, **kwargs)
         self.stdout = out.getvalue()
-        # Besides any expected warning, only the keyless Office model notice may appear.
-        allowed = r"Office model pass skipped: OPENAI_API_KEY is not set$"
+        # Besides any expected warning, only the keyless Office model notice and model-pass progress may appear.
+        allowed = r"Office model pass skipped: OPENAI_API_KEY is not set$|^progress: "
         lines = err.getvalue().splitlines()
         for line in lines:
             self.assertRegex(line, allowed if warning is None else f"{allowed}|{warning}")
