@@ -1165,6 +1165,8 @@ def make_plan(brain, paths, out=None):
                 if not out.exists():
                     break
                 out = plans_root(brain) / f"{now.strftime('%Y%m%d-%H%M%S')}-{attempt}.md"
+        # Absolute, so the printed approve-plan command names this file from any folder (or brain-relative).
+        out = pathlib.Path(out).resolve()
         if any(out.resolve().is_relative_to(folder.resolve()) for folder in (brain / "wiki", proposals_root(brain))):
             raise ValueError("save the plan outside wiki/ and ingest/proposals/")
         durable_write(out, text)

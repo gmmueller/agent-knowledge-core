@@ -1364,6 +1364,19 @@ class WikiProposals(unittest.TestCase):
         self.assertIn("approval finished; the proposal was closed.", recovered.stdout)
         self.assertIn("no interrupted approval", self.run_tool("recover").stdout)
 
+    def test_plan_saved_relative_to_another_folder_is_approved_from_anywhere(self):
+        self.propose()
+        here, elsewhere = self.root / "here", self.root / "elsewhere"
+        here.mkdir(), elsewhere.mkdir()
+        made = subprocess.run([sys.executable, "-X", "utf8", "-I", str(TOOLS / "wiki_edits.py"), "--brain",
+                               str(self.brain), "plan", NAME, "--out", "review.md"],
+                              cwd=here, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        self.assertTrue((here / "review.md").is_file())
+        published = self.run_printed(made.stdout, "Approve this exact plan: ", elsewhere)
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+        self.assertEqual(wiki_edits.proposals(self.brain), [])
+
     @unittest.skipUnless(os.name == "posix", "POSIX file modes")
     def test_published_pages_keep_their_permissions(self):
         page = self.brain / "wiki" / NAME
