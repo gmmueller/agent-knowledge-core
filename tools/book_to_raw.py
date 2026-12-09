@@ -108,7 +108,7 @@ def main() -> None:
     kept = sum(1 for p in pages if p)
     lr.merge_catalogue(a.publisher, [dict(id=front["source_id"], kind="book", title=a.title,
                                         published=a.published, url=a.url)])
-    message = f"fetched: {path.relative_to(lr.ROOT)}; {kept} page blocks of {len(pages)}; {sum(len(p.split()) for p in pages)} words; speakers={a.author}"
+    message = f"fetched: {path.relative_to(lr.ROOT).as_posix()}; {kept} page blocks of {len(pages)}; {sum(len(p.split()) for p in pages)} words; speakers={a.author}"
     with (lr.pub_dir(a.publisher) / "crawl-log.md").open("a", encoding="utf-8") as f:
         f.write(f"- {dt.datetime.now().isoformat(timespec='seconds')} {message}\n")
     print(message)

@@ -38,6 +38,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -140,6 +141,14 @@ def audit_all(check, workspace, show, name):
         check("JSON report parses", False, str(exc))
         report = None
     return outputs, report
+
+
+def without_ws(report, workspace):
+    """A report with its workspace path replaced by <ws>, in every form it can take: as given, JSON-escaped, and
+    with forward slashes (as the checklist's commands print it)."""
+    for form in (json.dumps(str(workspace))[1:-1], str(workspace), workspace.as_posix()):
+        report = report.replace(form, "<ws>")
+    return report
 
 
 def copy_example(root, name):
@@ -585,7 +594,7 @@ def shared_case(check, root, show):
     video = next((a for a in full["attention"] if a["subject"] == "strunk/yt-abcdefghijk"), {})
     check("attention: the selected video's next work is a library_yt.py fetch",
           [c for s in steps_of(full, video) for c in s["commands"]]
-          == [f"python -X utf8 -I tools/library_yt.py --workspace {workspace} fetch strunk --items yt-abcdefghijk"],
+          == [f"python -X utf8 -I tools/library_yt.py --workspace {shlex.quote(workspace.as_posix())} fetch strunk --items yt-abcdefghijk"],
           json.dumps(video)[:300])
     own = next((a for a in full["attention"] if a["code"] == "used-not-selected"), {})
     check("attention: a problem of one brain names only that brain, though both brains use the item",
@@ -907,11 +916,10 @@ def race_case(check, root, show):
         lost = {f["item"] for f in during["findings"] if f["code"] == "item-capture-lost" and f["certainty"] == "confirmed"}
         if moment == f"after {BRAIN}":
             check("read after the change, the run equals the settled answer exactly (JSON)",
-                  json.dumps(during).replace(str(copies["json"]), "<ws>")
-                  == json.dumps(after).replace(str(copies["after"]), "<ws>"))
+                  without_ws(json.dumps(during), copies["json"]) == without_ws(json.dumps(after), copies["after"]))
             _, after_text, _ = audit_during(copies["after"], "never", lambda ws: None)
-            check("... and the text report is identical too", text.replace(str(copies["text"]), "<ws>")
-                  == after_text.replace(str(copies["after"]), "<ws>"))
+            check("... and the text report is identical too",
+                  without_ws(text, copies["text"]) == without_ws(after_text, copies["after"]))
             continue
         if "same length" in label:
             check("the edit kept size, modification time and file id (only the content differs)",
@@ -991,8 +999,11 @@ def live_case(check, root, show):
         def mutate():
             rng = random.Random(7)
             while not stop.is_set():
-                state[0] = not state[0]
-                flip(workspace, state[0])
+                try:
+                    flip(workspace, not state[0])
+                    state[0] = not state[0]
+                except PermissionError:  # Windows refuses to rename a file the audit has open; try again
+                    pass
                 time.sleep(rng.uniform(0.001, 0.02))
 
         worker = threading.Thread(target=mutate)

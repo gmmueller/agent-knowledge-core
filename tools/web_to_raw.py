@@ -481,7 +481,7 @@ def fetch(args, cfg, client):
                 path = capture_path(base, url, mode)
                 lr.write_raw(path, front, body)
             captured[url] = (path, front)
-            log(args.publisher, f"fetched: {path.relative_to(lr.ROOT)}; {len(body.split())} words; speakers={speakers}")
+            log(args.publisher, f"fetched: {path.relative_to(lr.ROOT).as_posix()}; {len(body.split())} words; speakers={speakers}")
         except NeedsBrowser as e:
             failures += 1
             log(args.publisher, f"needs browser: {url}: {e}")

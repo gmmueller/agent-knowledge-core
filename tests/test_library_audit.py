@@ -1849,8 +1849,10 @@ class LibraryAudit(unittest.TestCase):
                                          "method": "page-text", "speakers": ["Ada Expert"], "speaker_method": "single"},
                      "**[¶1]** Alpha words, as the page reads now.\n")  # the page changed since the first capture
         log = self.ws.library / "acme" / "crawl-log.md"
+        # The second line is how capture tools logged the path on Windows before they used forward slashes.
+        windows = ALPHA.replace("/", "\\")
         log.write_text(f"- 2026-01-01T00:00:00 fetched: {ALPHA}; 4 words\n"
-                       f"- 2026-02-01T00:00:00 fetched: {ALPHA}; 4 words\n", encoding="utf-8")
+                       f"- 2026-02-01T00:00:00 fetched: {windows}; 4 words\n", encoding="utf-8")
         _, report = self.run_audit()
         self.finding(report, "capture-changed", path=ALPHA)
         self.assertFalse([s for s in report["checklist"] if s["kind"] == "capture"])

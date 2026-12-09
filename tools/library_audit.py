@@ -121,7 +121,8 @@ HEX12 = r"[0-9a-f]{12}"
 CAPTURE_SUFFIX = rf"(?:-{HEX12})?(?:-(?:recapture|revision)-\d{{8}})?(?:-\d+)?"
 DOC_SUFFIX = rf"(?:-{HEX12})?(?:-[a-z0-9]+)?-{HEX12}(?:-partial-{HEX12})?"  # doc_to_raw.py capture names
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-CRAWL_LOG_CAPTURE = re.compile(r"(?:fetched: |-> )(library/[^;\s]+?\.md)")
+# Logs written on Windows before the capture tools logged forward slashes use backslashes.
+CRAWL_LOG_CAPTURE = re.compile(r"(?:fetched: |-> )(library[/\\][^;\s]+?\.md)")
 
 
 PRIVATE = {"key", "files", "item_set"}  # bookkeeping, not part of the report
@@ -804,7 +805,7 @@ class Audit:
         text = self.read_text(path, "the crawl log (whether a capture was written more than once)", publisher=pub.name)
         for line in (text or "").splitlines():
             for match in CRAWL_LOG_CAPTURE.finditer(line):
-                pub.fetched.setdefault(match.group(1), []).append(line.strip())
+                pub.fetched.setdefault(match.group(1).replace("\\", "/"), []).append(line.strip())
 
     def load_sources(self, pub, path):
         where = dict(publisher=pub.name)
