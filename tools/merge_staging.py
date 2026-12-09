@@ -8,6 +8,8 @@ Reads <brain>/ingest/staging/*.yaml and the optional <brain>/ingest/slug-map.yam
 A bundle holds every point, quote and voice line about one canonical concept, each tagged with the lesson id and
 presenter, plus the count of distinct lessons (rules: 1 lesson = bench, 2+ = active). Entries also carry `date` (the raw
 file's published/created date, when it has one) and the worker's `freshness` tag (evergreen | tool-version), if given.
+Concept slugs must be plain file names (brainlib.slug_problem) that stay distinct on case-insensitive Windows and
+macOS (brainlib.name_key); `bundles` refuses to run while any is not, and `survey` warns.
 """
 import argparse
 import collections
@@ -59,13 +61,14 @@ def load(brain: pathlib.Path):
         for l in data.get("lessons") or []:
             presenters[l["id"]] = l.get("presenter") or l.get("speakers") or "unknown"
         for c in data.get("concepts") or []:
-            slug = slug_map.get(c["slug"], c["slug"])
+            original = brainlib.slug_key(c.get("slug"))
+            slug = slug_map.get(original, original)
             k = concepts[slug]
             k["types"][c.get("type")] += 1
             k["names"][c.get("name")] += 1
             k["aliases"].update(a for a in c.get("aliases") or [] if a)
             k["batches"].add(f.stem)
-            k["orig_slugs"].add(c["slug"])
+            k["orig_slugs"].add(original)
             if c.get("summary"):
                 k["summaries"].append({"batch": f.stem, "text": c["summary"]})
             for kind in ("points", "quotes"):
@@ -91,6 +94,11 @@ def load(brain: pathlib.Path):
     return concepts, voice, conflicts, presenters
 
 
+def origins(concepts: dict) -> dict:
+    """{final slug: where it came from}, for checking bundle file names."""
+    return {slug: brainlib.slug_origin(slug, k["batches"], k["orig_slugs"]) for slug, k in concepts.items()}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     brainlib.add_brain_arg(ap)
@@ -99,9 +107,15 @@ def main() -> None:
     brain = brainlib.brain_dir(a.brain)
     mode = a.mode
     concepts, voice, conflicts, presenters = load(brain)
+    out = brain / "ingest" / "bundles"
+    kept = [p.name for p in brainlib.carried_over(out)]
     if mode == "survey":
+        if report := brainlib.slug_report("merge_staging.py", origins(concepts), brainlib.SLUGS_WILL_REFUSE, kept):
+            print(report, file=sys.stderr)
         rows = []
         for slug, k in concepts.items():
+            if brainlib.slug_problem(slug):
+                continue
             lessons = {p["lesson"] for p in k["points"] + k["quotes"]}
             rows.append((slug, k["types"].most_common(1)[0][0], len(lessons), len(k["points"]), len(k["quotes"]),
                          "".join(sorted(k["batches"])), ",".join(sorted(k["orig_slugs"] - {slug}))))
@@ -109,7 +123,8 @@ def main() -> None:
             print(f"{r[1]:9} {r[0]:55} lessons={r[2]:3} pts={r[3]:3} q={r[4]:3} batches={r[5]} {('merged:' + r[6]) if r[6] else ''}")
         print(f"\n{len(rows)} concepts, {len(voice)} voice lines, {len(conflicts)} conflicts")
         return
-    out = brain / "ingest" / "bundles"
+    if report := brainlib.slug_report("merge_staging.py", origins(concepts), brainlib.SLUGS_REFUSED, kept):
+        raise SystemExit(report)
     out.mkdir(parents=True, exist_ok=True)
     for old in out.glob("*.yaml"):
         old.unlink()
@@ -128,7 +143,7 @@ def main() -> None:
             "points": k["points"],
             "quotes": k["quotes"],
         }
-        (out / f"{slug}.yaml").write_text(yaml.safe_dump(bundle, sort_keys=False, allow_unicode=True, width=200), encoding="utf-8")
+        brainlib.slug_file(out, slug).write_text(yaml.safe_dump(bundle, sort_keys=False, allow_unicode=True, width=200), encoding="utf-8")
     (out / "_voice.yaml").write_text(yaml.safe_dump(voice, sort_keys=False, allow_unicode=True, width=200), encoding="utf-8")
     (out / "_conflicts.yaml").write_text(yaml.safe_dump(conflicts, sort_keys=False, allow_unicode=True, width=200), encoding="utf-8")
     print(f"wrote {len(concepts)} bundles, _voice.yaml ({len(voice)}), _conflicts.yaml ({len(conflicts)})")
