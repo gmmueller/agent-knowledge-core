@@ -26,6 +26,8 @@ The default `--backend local` tries workspace adapters in folder-name order, the
 
 With `OPENAI_API_KEY` set, the built-in PDF adapter sends pages with fewer than 20 extracted characters to OpenAI. If PyMuPDF is installed, it also sends pages where one image covers at least 60% of the page. Without PyMuPDF, the capture is saved as partial, so a later capture with PyMuPDF installed checks those pages. Each request contains up to 50 pages and 32 mebibytes of PDF data. The slices omit annotations and navigation links. The adapter splits and retries failed slices. It keeps the extracted text for pages above the size limit and pages that still fail after two attempts on their own. A later capture can retry failed pages.
 
+The adapter flushes a `progress:` line to stderr after each successful slice or final page failure, with a running count of pages processed.
+
 Set `OPENAI_PDF_MODEL` to override `gpt-6.1-terra`. Set `OPENAI_BASE_URL` to change the API base URL. The adapter checks model availability before the first model request. If the key or model is unavailable, the adapter warns and uses the extracted text.
 
 The adapter caches successful readings, including blank pages, in `<workspace>/.secrets/pdf-page-readings/`. Captures reuse cached readings for unchanged pages across editions. A nonblank model reading becomes the page's capture text and carries a `(model reading)` label. You can cite the page by number. Quote checks skip the model text.

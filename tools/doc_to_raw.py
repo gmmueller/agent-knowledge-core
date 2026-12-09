@@ -569,7 +569,10 @@ def pdf_model_blocks(src, content, workspace, quick, model, cache_key, check_mod
         pending.clear()
         quick.incomplete = True
 
+    done, total = 0, len(pending)
+
     def read_slice(batch):
+        nonlocal done
         indices = [index for index, _, _ in batch]
         try:
             data = pdf_slice(pypdf, reader, indices)
@@ -590,14 +593,17 @@ def pdf_model_blocks(src, content, workspace, quick, model, cache_key, check_mod
                 middle = len(batch) // 2
                 read_slice(batch[:middle])
                 read_slice(batch[middle:])
-            return
+                return
+        else:
+            for (index, path, _), text in zip(batch, texts):
+                readings[index] = text
+                try:
+                    brainlib.atomic_write(path, json.dumps(text))
+                except OSError:
+                    quick.warnings += (f"{quick.blocks[index][0]}: could not cache the model reading",)
 
-        for (index, path, _), text in zip(batch, texts):
-            readings[index] = text
-            try:
-                brainlib.atomic_write(path, json.dumps(text))
-            except OSError:
-                quick.warnings += (f"{quick.blocks[index][0]}: could not cache the model reading",)
+        done += len(batch)
+        print(f"progress: {src.name}: read {done} of {total} pages with the model", file=sys.stderr, flush=True)
 
     batch, size = [], 0
     for entry in pending:
