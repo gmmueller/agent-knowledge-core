@@ -1465,6 +1465,16 @@ class LibraryAudit(unittest.TestCase):
         stray = self.confirmed(during) - (self.confirmed(before) | self.confirmed(after))
         self.assertEqual(stray, set(), "confirmed from a mix of versions")
 
+    def test_an_unknown_item_is_uncertain_when_the_catalogue_changes_during_the_audit(self):
+        self.ws.select("topic-a", "acme/web-ghost", "A")
+        _, before = self.run_audit()
+        self.assertEqual(self.finding(before, "item-not-in-catalogue")["certainty"], "confirmed")
+        _, during = self.audit_with_change("after topic-b", lambda: self.ws.append_catalogue(
+            "acme", "web-ghost\tpost\tGhost\t\t\t\thttps://acme.example/ghost\tacme-blog\t"))
+        ghost = self.finding(during, "item-not-in-catalogue")
+        self.assertEqual(ghost["certainty"], "uncertain")  # the item was added while the audit ran
+        self.assertIn("its inputs changed during the audit", ghost["message"])
+
     def test_claim_changed_after_it_was_read(self):
         self.missing_notes_both_brains_claim()
         _, before = self.run_audit()
@@ -1762,6 +1772,20 @@ class LibraryAudit(unittest.TestCase):
         self.assertEqual(edit["commands"], [])
         self.assertFalse([s for s in unprotected["checklist"] if s["kind"] == "close"])
 
+    def test_checklist_proposes_changes_to_owner_edited_pages(self):
+        # wiki_edits.py write refuses a page its owner edited: the checklist proposes the change instead.
+        self.build_attention_example(protect_b=True)
+        with open(self.root / "topic-b" / "wiki" / "topics" / "newer.md", "a", encoding="utf-8", newline="\n") as f:
+            f.write("- An owner's note.\n")
+        _, report = self.run_audit()
+        edit = self.step(report, "edit", do="topic-b")
+        self.assertEqual(edit["commands"], [
+            f"python -X utf8 -I tools/wiki_edits.py --brain {self.root.as_posix()}/topic-b propose wiki/topics/newer.md "
+            "--from <draft.md> --why <why>"])
+        self.assertIn("wiki/topics/newer.md: its owner edited it, so the change is proposed, not written; the owner "
+                      "reviews it (wiki_edits.py review, then approve or reject)", edit["details"])
+        self.assert_commands_are_real(report)
+
     def test_checklist_does_not_recapture_an_item_that_already_has_a_new_capture(self):
         # An edited web capture, already captured again (a dated recapture that supersedes it): the edited file
         # stays, so capture-changed stays until the hashes are re-recorded. Recapturing again would loop forever.
@@ -1892,7 +1916,33 @@ class LibraryAudit(unittest.TestCase):
                 for entry in view[key]:
                     self.assertIn(entry, full[key])
         _, only_a = self.run_audit("--brain", "topic-a")
-        self.assertFalse([s for s in only_a["checklist"] if "bravo/book-handbook" in s["do"]])
+        self.assertFalse([s for s in only_a["checklist"] if "bravo/raw/book/handbook.md" in s["do"]
+                          and s["kind"] == "requote"])  # topic-b's re-anchoring is not topic-a's work
+
+    def test_a_filtered_checklist_keeps_what_re_recording_hashes_waits_for(self):
+        # Re-recording capture hashes covers the whole workspace: topic-a's view keeps that step, so it keeps
+        # bravo's repair too. Recording first would accept topic-b's edited handbook as a good capture.
+        self.build_attention_example()
+        _, full = self.run_audit()
+        record = self.step(full, "record")
+        for args in (["--brain", "topic-a"], ["--brain", "topic-b"], ["--publisher", "acme"],
+                     ["--publisher", "bravo"]):
+            _, view = self.run_audit(*args)
+            ids = {s["id"] for s in view["checklist"] + view["next_work"]}
+            if record["id"] in ids:
+                waits, todo = set(), list(record["after"])
+                while todo:
+                    step = todo.pop()
+                    waits.add(step)
+                    todo += self.step_by_id(full, step)["after"]
+                self.assertLessEqual(waits, ids, args)
+        _, only_a = self.run_audit("--brain", "topic-a")
+        self.assertIn(record["id"], {s["id"] for s in only_a["checklist"]})
+        self.step(only_a, "capture", do="bravo/book-handbook")
+        self.step(only_a, "move", do="library/bravo/raw/book/handbook.md")
+
+    def step_by_id(self, report, step_id):
+        return next(s for s in report["checklist"] + report["next_work"] if s["id"] == step_id)
 
     def test_checklist_waits_for_a_quiet_workspace(self):
         _, clean = self.run_audit()
@@ -1937,7 +1987,7 @@ class LibraryAudit(unittest.TestCase):
         self.assertGreater(self.assert_commands_are_real(report), 10)
 
     def test_commands_quote_paths_with_spaces(self):
-        spaced = Path(self.temp.name) / "my workspace"
+        spaced = Path(self.temp.name).resolve() / "my workspace"  # resolved: no 8.3 short names (RUNNER~1)
         shutil.copytree(self.root, spaced)
         (spaced / BETA).unlink()
         _, report = self.run_audit(root=spaced)

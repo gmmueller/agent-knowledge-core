@@ -100,6 +100,7 @@ import yaml
 import brainlib
 import content_hashes as hashes
 import library_raw as lr
+import wiki_edits
 
 VERSION = 3
 CONTENT_CHECK_LIMIT = 1_000_000  # bytes: files up to this size are re-hashed when the audit checks for changes
@@ -1118,7 +1119,10 @@ class Audit:
         if problem:
             code = ("item-invalid" if pub is None and item is None else
                     "item-unknown-publisher" if pub is None else "item-not-in-catalogue")
-            self.add("integrity", code, problem, key=("item-ref", address), publisher=publisher, item=address)
+            # The catalogue is an input: if it changes during the audit, demote() makes this uncertain.
+            catalogue = {f"library/{publisher}/catalogue.tsv"} if pub is not None else set()
+            self.add("integrity", code, problem, key=("item-ref", address), files=catalogue, publisher=publisher,
+                     item=address)
             return None
         if cause:
             self.mark(cause, items={address}, fallback=("unknown", f"{cause} could not be read",
@@ -1824,6 +1828,22 @@ def missing_capture_rows(audit):
 # --- what needs attention: recommended next steps, using the framework's own tools ---------------------
 
 
+def waited_for(steps, kept):
+    """Ids of the steps that fix a kept entry, plus every step a kept `record` step waits for (and what those
+    wait for). Re-recording capture hashes covers the whole workspace: run before a repair another publisher
+    or brain still needs, it would accept that unrepaired file. Other waits only order the view."""
+    by_id = {step["id"]: step for step in steps}
+    found = {step["id"] for step in steps if set(step["fixes"]) & kept}
+    todo = [a for i in found if by_id[i]["kind"] == "record" for a in by_id[i]["after"]]
+    while todo:
+        step = todo.pop()
+        if step in found or step not in by_id:
+            continue
+        found.add(step)
+        todo += by_id[step]["after"]
+    return found
+
+
 def command(tool, *args):
     """A command line to run from the repository root. <placeholders> (one word each) mark values only the user
     knows; replace them before running."""
@@ -1901,6 +1921,8 @@ class Planner:
         self.steps = {}   # key -> step
         self.work = {}    # pending work (not repairs): key -> step
         self.waits = []   # steps whose result decides the next steps
+        self.owned = {}   # brain -> pages protected by an owner edit
+        self.unknown_owned = {}  # brain -> why its protected pages could not be read
         self.after_checkpoint = []  # brains whose edit pass can only close after the checkpoint's follow-up
 
     # --- building ----------------------------------------------------------------------------------
@@ -1929,6 +1951,16 @@ class Planner:
     def protected(self, brain):
         """Does the brain use wiki edit protection (wiki_edits.py record --init was run)?"""
         return (self.audit.ws / brain / "wiki" / ".agent-baseline.json").is_file()
+
+    def owner_edited(self, brain):
+        """Pages (`wiki/...`) that wiki_edits.py protects in this brain: an agent proposes changes to them."""
+        if brain not in self.owned:
+            try:
+                pages = wiki_edits.protected_pages(self.audit.ws / brain) if self.protected(brain) else set()
+            except (OSError, ValueError) as exc:  # unreadable protection state: propose for every page
+                pages, self.unknown_owned[brain] = set(), one_line(exc)
+            self.owned[brain] = {f"wiki/{page}" for page in pages}
+        return self.owned[brain]
 
     def open_pass(self, brain):
         """Is a wiki edit pass open in this brain (wiki_edits.py begin was run, the pass not yet closed)?"""
@@ -2373,8 +2405,19 @@ class Planner:
                                 f"`sources:`, if it is listed there)"
                                 for page in pages for where, old, new in changes if where == page]
             if self.protected(brain):  # the pass is begun by its own step (or is open already): write only
-                step["commands"] = [command("wiki_edits", "--brain", self.brain_path(brain), "write", page, "--from",
-                                            "<draft.md>") for page in pages]
+                owned = self.owner_edited(brain)
+                proposed = [page for page in pages if page in owned or brain in self.unknown_owned]
+                step["commands"] = [
+                    command("wiki_edits", "--brain", self.brain_path(brain), "propose", page, "--from", "<draft.md>",
+                            "--why", "<why>") if page in proposed else
+                    command("wiki_edits", "--brain", self.brain_path(brain), "write", page, "--from", "<draft.md>")
+                    for page in pages]
+                if proposed:
+                    reason = (f"its protected pages could not be read ({self.unknown_owned[brain]})"
+                              if brain in self.unknown_owned else "its owner edited it")
+                    step["details"] += [f"{page}: {reason}, so the change is proposed, not written; the owner "
+                                        "reviews it (wiki_edits.py review, then approve or reject)"
+                                        for page in proposed]
         elif kind == "requote":
             brain, file = key[1], key[2]
             pages = [self.audit.ws / brain / page for page in step["data"]["pages"]]
@@ -2543,6 +2586,7 @@ def select(full, publishers=(), brains=()):
     pubs = [p for p in full["publishers"] if (not P or p["name"] in P) and (not B or p["name"] in reach)]
     brain_rows = [b for b in full["brains"] if (not B or b["name"] in B) and (not P or set(b["publishers"]) & P)]
     kept = {entry["id"] for entry in findings + unchecked}
+    steps = waited_for(full["checklist"] + full["next_work"], kept)
     return {
         "tool": full["tool"], "version": full["version"], "workspace": full["workspace"], "read_only": True,
         "filters": {"publishers": sorted(P), "brains": sorted(B)},
@@ -2552,8 +2596,8 @@ def select(full, publishers=(), brains=()):
                     "publishers": len(pubs), "brains": len(brain_rows), "affected_items": len(dossiers),
                     "needs_attention": sum(bool(set(a["entries"]) & kept) for a in full["attention"])},
         "attention": [a for a in full["attention"] if set(a["entries"]) & kept],
-        "checklist": [s for s in full["checklist"] if set(s["fixes"]) & kept],
-        "next_work": [s for s in full["next_work"] if set(s["fixes"]) & kept],
+        "checklist": [s for s in full["checklist"] if s["id"] in steps],
+        "next_work": [s for s in full["next_work"] if s["id"] in steps],
         "publishers": pubs, "brains": brain_rows, "affected_items": dossiers,
         "missing_captures": [m for m in full["missing_captures"] if (not P or m["publisher"] in P)
                              and (not B or set(m["brains"]) & B)],
