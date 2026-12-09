@@ -1893,6 +1893,32 @@ class LibraryAudit(unittest.TestCase):
         self.assertIn("'<x;touch PWN;\\>'", line)
         self.assertTrue(audit.command("wiki_edits", "--from", audit.DRAFT).endswith(" --from <draft.md>"))
 
+    def test_quoted_values_reach_the_tool_unchanged_in_bash_and_powershell(self):
+        values = ["Ada's Handbook", "safe'; Set-Content PWN owned; 'x", "<x;touch PWN;\\>", "$HOME and `date`",
+                  "a;b c", "plain"]
+        mixed = "it's $HOME; touch PWN"  # an apostrophe and a $: bash's form (PowerShell splits it, runs nothing)
+        script = self.root / "argv.py"
+        script.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+        head = f"{audit.shell_quote(Path(sys.executable).as_posix())} {audit.shell_quote(script.as_posix())}"
+        shells = []
+        if os.name != "nt" and shutil.which("bash"):
+            shells.append(("bash", ["bash", "-c"], head))
+        powershell = shutil.which("pwsh") or (shutil.which("powershell") if os.name == "nt" else None)
+        if powershell:
+            shells.append(("powershell", [powershell, "-NoProfile", "-NonInteractive", "-Command"], "& " + head))
+        if not shells:
+            self.skipTest("no bash or PowerShell")
+        for name, run, start in shells:
+            with self.subTest(shell=name):
+                line = " ".join([start, *map(audit.shell_quote, values + [mixed])])
+                out = subprocess.run([*run, line], cwd=self.root, capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(out.returncode, 0, out.stderr)
+                got = json.loads(out.stdout)
+                self.assertEqual(got[:len(values)], values)
+                if name == "bash":
+                    self.assertEqual(got[len(values):], [mixed])
+                self.assertFalse((self.root / "PWN").exists())
+
     def test_a_re_anchoring_on_its_own_begins_an_edit_pass(self):
         # topic-b's only repair is re-anchoring on an edited book capture (same path once captured again):
         # requote.py registers its writes only in an open pass, so the checklist begins one first.

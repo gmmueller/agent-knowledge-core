@@ -1862,8 +1862,18 @@ def command(tool, *args):
     the user knows; replace them before running."""
     # Paths use forward slashes, which work in PowerShell on Windows and in bash on macOS/Linux.
     shown = [arg if isinstance(arg, Placeholder) else
-             shlex.quote(arg.as_posix() if isinstance(arg, pathlib.PurePath) else str(arg)) for arg in args]
+             shell_quote(arg.as_posix() if isinstance(arg, pathlib.PurePath) else str(arg)) for arg in args]
     return " ".join(["python -X utf8 -I", f"tools/{tool}.py", *shown])
+
+
+def shell_quote(value):
+    """One argument, quoted alike for bash and PowerShell. Single quotes, except around a value with an
+    apostrophe (bash's '"'"' escape splits it into pieces in PowerShell): double quotes, which both shells
+    leave alone unless the value holds $, a backtick, a backslash, a double quote or `!`. A value with both
+    keeps bash's form: right in bash; in PowerShell its pieces are split apart but each stays quoted."""
+    if "'" in value and not set(value) & set('$`"!\\'):
+        return f'"{value}"'
+    return shlex.quote(value)
 
 
 ATTENTION_GROUPS = (("integrity", "confirmed problem"), ("changed", "changed during the audit"),
