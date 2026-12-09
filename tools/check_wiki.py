@@ -99,9 +99,16 @@ WARNING = "warning: "  # prefix for findings that print but don't fail the check
 _recorders: list[dict] = []  # inputs being collected: the checked file's, plus any cached computation inside it
 
 
+# Recorded when one check saw an input with two different values (it changed between two reads). No current
+# value equals it, so a result built on both versions is never saved or reused.
+CONFLICTING = "<changed between two reads in one check>"
+
+
 def record(kind: str, key, value) -> None:
     for inputs in _recorders:
-        inputs.setdefault(kind, {})[str(key)] = value
+        seen = inputs.setdefault(kind, {})
+        key_text = str(key)
+        seen[key_text] = CONFLICTING if key_text in seen and seen[key_text] != value else value
 
 
 _details: dict[str, object] = {}  # digest -> the value it summarises (page list, settings, ...) for --explain

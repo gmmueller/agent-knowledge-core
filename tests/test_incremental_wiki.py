@@ -1429,6 +1429,25 @@ class CommandLine(Fixture):
         self.assertEqual(self.run_tool("--cache", self.root / "x.json").returncode, 2)
 
 
+class ConflictingObservations(unittest.TestCase):
+    def test_an_input_seen_with_two_values_in_one_check_is_never_current(self):
+        # Two links to one outside file: it is created between their existence checks. The findings mix both
+        # versions, so the result must not be saved, whatever the file looks like afterwards.
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "guide.md"
+            with check_wiki.capture() as inputs:
+                check_wiki.exists(target)
+                target.write_text("now here\n", encoding="utf-8", newline="\n")
+                check_wiki.exists(target)
+            self.assertEqual(inputs["exists"][str(target)], check_wiki.CONFLICTING)
+            self.assertFalse(check_wiki._Snapshot().unchanged(inputs))
+            # Repeating the same value is no conflict.
+            with check_wiki.capture() as inputs:
+                check_wiki.exists(target)
+                check_wiki.exists(target)
+            self.assertTrue(check_wiki._Snapshot().unchanged(inputs))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, help="private scratch directory (default: the system temp folder)")
