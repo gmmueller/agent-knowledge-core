@@ -2095,9 +2095,15 @@ class LibraryAudit(unittest.TestCase):
             for key in ("attention", "checklist", "next_work"):
                 for entry in view[key]:
                     self.assertIn(entry, full[key])
-        _, only_a = self.run_audit("--brain", "topic-a")
-        self.assertFalse([s for s in only_a["checklist"] if "bravo/raw/book/handbook.md" in s["do"]
-                          and s["kind"] == "requote"])  # topic-b's re-anchoring is not topic-a's work
+            steps = view["checklist"] + view["next_work"]
+            ids = {s["id"] for s in steps}
+            for step in steps:  # no step waits for one the view leaves out (the final re-audit only orders it)
+                if step["kind"] != "audit":
+                    self.assertLessEqual(set(step["after"]), ids, (args, step["do"]))
+        _, only_b = self.run_audit("--brain", "topic-b")
+        _, only_bravo = self.run_audit("--publisher", "bravo")
+        for view in (only_b, only_bravo):  # topic-a's new capture is not topic-b's or bravo's work
+            self.assertFalse([s for s in view["next_work"] if "acme/web-delta" in s["do"]])
 
     def test_a_filtered_checklist_keeps_what_re_recording_hashes_waits_for(self):
         # Re-recording capture hashes covers the whole workspace: topic-a's view keeps that step, so it keeps
@@ -2120,6 +2126,31 @@ class LibraryAudit(unittest.TestCase):
         self.assertIn(record["id"], {s["id"] for s in only_a["checklist"]})
         self.step(only_a, "capture", do="bravo/book-handbook")
         self.step(only_a, "move", do="library/bravo/raw/book/handbook.md")
+
+    def test_a_filtered_checklist_keeps_what_closing_a_brain_waits_for(self):
+        # topic-b (protected) cites an acme capture a recapture supersedes, and a bravo capture that is gone with
+        # no recorded hash. acme's view keeps topic-b's close and check steps: check_wiki.py fails while the
+        # bravo citation is unresolved, so the view keeps bravo's capture step (and whatever it waits for) too.
+        self.ws.capture("acme", "web", "web-alpha", "Alpha", name="00000000-alpha-recapture-20260102.md",
+                        supersedes="00000000-alpha.md")
+        manifest = self.ws.library / "bravo" / ".capture-hashes.json"
+        write(manifest, re.sub(r'\s*"[^"]*handbook\.md"\s*:\s*"[^"]*",?', "", manifest.read_text(encoding="utf-8")))
+        (self.root / HANDBOOK).unlink()
+        subprocess.run([sys.executable, "-X", "utf8", "-I", str(REPO / "tools" / "wiki_edits.py"), "--brain",
+                        str(self.root / "topic-b"), "record", "--init"], check=True, capture_output=True)
+        _, full = self.run_audit()
+        self.assertTrue(any("handbook" in s["do"] for s in full["checklist"] if s["kind"] == "capture"))
+        for args in (["--publisher", "acme"], ["--publisher", "bravo"], ["--brain", "topic-a"],
+                     ["--brain", "topic-b"]):
+            _, view = self.run_audit(*args)
+            steps = view["checklist"] + view["next_work"]
+            ids = {s["id"] for s in steps}
+            for step in steps:
+                if step["kind"] in ("close", "check"):
+                    self.assertLessEqual(set(step["after"]), ids, (args, step["do"]))
+        _, acme = self.run_audit("--publisher", "acme")
+        self.step(acme, "close", do="topic-b")
+        self.step(acme, "capture", do="bravo/book-handbook")
 
     def step_by_id(self, report, step_id):
         return next(s for s in report["checklist"] + report["next_work"] if s["id"] == step_id)
