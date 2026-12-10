@@ -437,6 +437,9 @@ class DocumentCapture(unittest.TestCase):
         return src
 
     def test_docx_uses_model_for_text_boxes_and_large_pictures(self):
+        # Skip the whole test without python-docx: a skip inside each subTest below would leave the
+        # conversion-count assertions after the loop to fail on zero conversions.
+        self.optional("docx")
         pdf = self.make_pdf("rendered.pdf", [("Box text.", 0), ("Scan labels.", 0)]).read_bytes()
         fake, get = self.fake_pdf_provider()
         with patch.object(docs, "convert_office_pdf", return_value=pdf) as convert:

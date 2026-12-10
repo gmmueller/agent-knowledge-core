@@ -294,7 +294,7 @@ def fetch(publisher, config, ids):
                 stage.parent.mkdir(parents=True, exist_ok=True)
                 with stage.open("x", encoding="utf-8") as f:
                     json.dump({"item": item_id, "front": front, "lines": lines}, f, ensure_ascii=False, indent=2)
-            message = f"OK {item_id}: {method}, {len(lines)} lines -> {output.relative_to(lr.ROOT)}"
+            message = f"OK {item_id}: {method}, {len(lines)} lines -> {output.relative_to(lr.ROOT).as_posix()}"
             messages.append(message)
             print(message, flush=True)
         except Exception as error:

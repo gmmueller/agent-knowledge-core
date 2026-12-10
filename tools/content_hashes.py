@@ -24,6 +24,7 @@ def file_hashes(path):
 
 
 def data_hashes(data):
+    """Hashes of bytes already read (so a caller can hash and parse one read of a file)."""
     normalized = data.replace(b"\r\n", b"\n")
     # Old manifests may contain the digest of the original bytes, including a CRLF checkout.
     canonical = hashlib.sha256(normalized).hexdigest()
