@@ -548,7 +548,13 @@ class Audit:
         """(frontmatter dict | None, had frontmatter)."""
         match = FRONTMATTER.match(text)
         if not match:
-            return None, False
+            if text.partition("\n")[0].rstrip() != "---":
+                return None, False
+            # It opens a frontmatter block that never closes: its fields are unread, not absent.
+            self.add("integrity", code, "frontmatter is not closed (no second `---` line)", path=self.rel(path),
+                     **where)
+            self.skip(path, "invalid", "frontmatter is not closed", skipped, **where)
+            return None, True
         front, ok = self.parse_yaml(match.group(1), path, code, skipped, label="frontmatter YAML", **where)
         if not ok:
             return None, True
@@ -2102,7 +2108,22 @@ class Planner:
     def fix(self, row, what):
         path = row.get("path") or ""
         brain = next((b["name"] for b in self.audit.brain_refs if path.startswith(b["name"] + "/")), None)
-        key = self.add(("fix", path), "fix", f"Fix {path}: {what}", [row["id"]], brains=[brain] if brain else [])
+        page = path[len(brain) + 1:] if brain else ""
+        if brain and page.startswith("wiki/") and self.protected(brain):  # through its edit pass, like other edits
+            owned = page in self.owner_edited(brain) or brain in self.unknown_owned
+            key = self.add(("fix", path), "fix", f"Fix {path}: {what}. In {brain}'s wiki edit pass: correct a draft "
+                           "of the page, then " + ("propose it (its owner edited it; the owner reviews it with "
+                                                   "wiki_edits.py review, then approves or rejects)" if owned
+                                                   else "write it"),
+                           [row["id"]], brains=[brain], after=self.begin(brain, [row["id"]]),
+                           commands=[command("wiki_edits", "--brain", self.brain_path(brain), "propose", page,
+                                             "--from", DRAFT, "--why", WHY) if owned else
+                                     command("wiki_edits", "--brain", self.brain_path(brain), "write", page,
+                                             "--from", DRAFT)])
+            self.add(("close", brain), "close", f"Close {brain}'s wiki edit pass", [row["id"]], brains=[brain],
+                     after=[key], commands=[command("build_wiki_index", "--brain", self.brain_path(brain))])
+        else:
+            key = self.add(("fix", path), "fix", f"Fix {path}: {what}", [row["id"]], brains=[brain] if brain else [])
         if brain:
             self.add(("check", brain), "check", f"Check {brain}'s citations and quotes", [row["id"]], brains=[brain],
                      after=[key], commands=[command("check_wiki", "--brain", self.brain_path(brain))])
@@ -2334,7 +2355,7 @@ class Planner:
                 continue
             brain = key[1]
             step["after"] += [k for k, s in self.steps.items() if k not in step["after"] and k != key and (
-                s["kind"] in ("move", "capture", "requote") or (s["kind"] in ("edit", "decide", "begin")
+                s["kind"] in ("move", "capture", "requote") or (s["kind"] in ("edit", "fix", "decide", "begin")
                                                                  and brain in s["brains"]))]
         if self.waits:
             self.add(("checkpoint",), "checkpoint", "Run the audit again: what the steps before this one produced "

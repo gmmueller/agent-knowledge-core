@@ -1919,6 +1919,40 @@ class LibraryAudit(unittest.TestCase):
                     self.assertEqual(got[len(values):], [mixed])
                 self.assertFalse((self.root / "PWN").exists())
 
+    def test_an_unclosed_frontmatter_block_is_reported_not_read_as_empty(self):
+        page = self.root / "topic-b" / "wiki" / "topics" / "open-front.md"
+        write(page, f"---\ntype: topic\nsources:\n- {BETA}\nupdated: 2026-01-01\n# Open\n")
+        _, report = self.run_audit()
+        finding = self.finding(report, "page-frontmatter")
+        self.assertEqual(finding["path"], "topic-b/wiki/topics/open-front.md")
+        self.assertIn("frontmatter is not closed", finding["message"])
+        self.assertIn("topic-b/wiki/topics/open-front.md", [u["path"] for u in report["unchecked"]])
+
+    def test_a_wiki_page_fix_goes_through_edit_protection(self):
+        # topic-b uses edit protection: a broken page is corrected in an edit pass, and an owner-edited one is
+        # proposed for the owner to review.
+        page = self.root / "topic-b" / "wiki" / "topics" / "shared.md"
+        text = page.read_text(encoding="utf-8")
+        page.write_text(text.replace("updated: 2026-01-01", "updated: 2026-13-45"), encoding="utf-8", newline="\n")
+        subprocess.run([sys.executable, "-X", "utf8", "-I", str(REPO / "tools" / "wiki_edits.py"), "--brain",
+                        str(self.root / "topic-b"), "record", "--init"], check=True, capture_output=True)
+        _, report = self.run_audit()
+        ws = self.root.as_posix()
+        fix = self.step(report, "fix", do="topic-b/wiki/topics/shared.md")
+        begin = self.step(report, "begin", do="topic-b")
+        self.assertIn(begin["id"], fix["after"])
+        self.assertIn(fix["id"], self.step(report, "close", do="topic-b")["after"])
+        self.assertEqual(fix["commands"], [f"python -X utf8 -I tools/wiki_edits.py --brain {ws}/topic-b write "
+                                           "wiki/topics/shared.md --from <draft.md>"])
+        self.assert_commands_are_real(report)
+        with open(page, "a", encoding="utf-8", newline="\n") as handle:  # its owner edits it
+            handle.write("- An owner's note.\n")
+        _, report = self.run_audit()
+        fix = self.step(report, "fix", do="topic-b/wiki/topics/shared.md")
+        self.assertEqual(fix["commands"], [f"python -X utf8 -I tools/wiki_edits.py --brain {ws}/topic-b propose "
+                                           "wiki/topics/shared.md --from <draft.md> --why <why>"])
+        self.assertIn("the owner reviews it", fix["do"])
+
     def test_a_re_anchoring_on_its_own_begins_an_edit_pass(self):
         # topic-b's only repair is re-anchoring on an edited book capture (same path once captured again):
         # requote.py registers its writes only in an open pass, so the checklist begins one first.
