@@ -1839,13 +1839,18 @@ def missing_capture_rows(audit):
 # --- what needs attention: recommended next steps, using the framework's own tools ---------------------
 
 
+WHOLE_CHECKS = ("record", "close", "check")
+
+
 def waited_for(steps, kept):
-    """Ids of the steps that fix a kept entry, plus every step a kept `record` step waits for (and what those
-    wait for). Re-recording capture hashes covers the whole workspace: run before a repair another publisher
-    or brain still needs, it would accept that unrepaired file. Other waits only order the view."""
+    """Ids of the steps that fix a kept entry, plus every step a kept `record`, `close` or `check` step waits for
+    (and what those wait for). Re-recording capture hashes covers the whole workspace: run before a repair
+    another publisher or brain still needs, it would accept that unrepaired file. Closing and checking a brain
+    covers every page it holds: run before a capture another publisher's citation in it needs, check_wiki.py
+    fails. Other waits only order the view (the final re-audit waits for everything)."""
     by_id = {step["id"]: step for step in steps}
     found = {step["id"] for step in steps if set(step["fixes"]) & kept}
-    todo = [a for i in found if by_id[i]["kind"] == "record" for a in by_id[i]["after"]]
+    todo = [a for i in found if by_id[i]["kind"] in WHOLE_CHECKS for a in by_id[i]["after"]]
     while todo:
         step = todo.pop()
         if step in found or step not in by_id:
@@ -2355,7 +2360,7 @@ class Planner:
                 continue
             brain = key[1]
             step["after"] += [k for k, s in self.steps.items() if k not in step["after"] and k != key and (
-                s["kind"] in ("move", "capture", "requote") or (s["kind"] in ("edit", "fix", "decide", "begin")
+                s["kind"] in ("move", "capture") or (s["kind"] in ("edit", "requote", "fix", "decide", "begin")
                                                                  and brain in s["brains"]))]
         if self.waits:
             self.add(("checkpoint",), "checkpoint", "Run the audit again: what the steps before this one produced "
